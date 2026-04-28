@@ -1,0 +1,379 @@
+~ Add any new components here.
+~ For example subgroup constructions, see 'UNIFAC sub.txt'
+~ When multiple constructions are possible, the correct one has the least number of **DIFFERENT** subgroups
+~ Sources for thermodynamic data: NIST webbook, chemeo, Introduction to Chemical Engineering Thermodynamics book
+~
+~ A,B,C are Antoine equation parameters: A - B/(T+C)
+~ If the units differ from the default, they may be specified. The default is...
+~ vap = "ln", "kPa", "C"
+~
+~ Some optional parameters can be specified when using an extended form of the Antoine equation.
+~ For example, adding...
+~ ext = "212.89", "ln T"
+~ ext = "54.2", "T^", "2.3"
+~ vap = "mbar", "log10"
+~ ... means the equation is log10( Psat in mbar ) = A-B/(T+C) + 212.89 * ln(T) + 54.2 * T^2.3
+~
+~ Available pressure units: Pa, kPa, bar, mbar, atm, mmHg/torr, psi
+~ Available temperature units: C, K, F, R
+
+{
+	name = "Benzene"
+	MW   = "78.11304"
+	A    = "13.7819"
+	B    = "2726.81"
+	C    = "217.572"
+	ACH	 = "6"
+}
+{
+	name = "Toluene"
+	MW   = "92.13972"
+	A    = "13.932"
+	B    = "3056.96"
+	C    = "217.625"
+	ACH	 = "5"
+	ACCH3 = "1"
+}
+{
+	name = "Xylenes"				~ properties most likely for m-xylene
+	MW   = "106.1664"
+	A    = "14.1387"
+	B    = "3381.81"
+	C    = "216.12"
+	ACH	 = "4"
+	ACCH3 = "2"
+}
+{
+	name = "Trimethyl benzene"		~ mesitylene
+	MW   = "120.19308"
+	A    = "14.27434669"
+	B    = "3614.188219"
+	C    = "209.578"
+	ACH	 = "3"
+	ACCH3 = "3"
+}
+{
+	name = "Tetramethyl benzene"	~ 
+	MW   = "134.21976"
+	A    = "14.7275"
+	B    = "4186.97"
+	C    = "216.175"
+	ACH	 = "2"
+	ACCH3 = "4"
+}
+{
+	name = "C4 (butane)"			~ these are all n-alkyl
+	MW   = "58.1224"
+	A    = "13.6608"
+	B    = "2154.7"
+	C    = "238.789"
+	CH3	 = "2"
+	CH2	 = "2"
+}
+{
+	name = "C5 (pentane)"
+	MW   = "72.14908"
+	A    = "13.7667"
+	B    = "2451.88"
+	C    = "232.014"
+	CH3	 = "2"
+	CH2	 = "3"
+}
+{
+	name = "C6 (hexane)"
+	MW   = "86.17576"
+	A    = "13.8193"
+	B    = "2696.04"
+	C    = "224.317"
+	CH3	 = "2"
+	CH2	 = "4"
+}
+{
+	name = "C7 (heptane)"
+	MW   = "100.20244"
+	A    = "13.8622"
+	B    = "2910.26"
+	C    = "216.432"
+	CH3	 = "2"
+	CH2	 = "5"
+}
+{
+	name = "C8 (octane)"
+	MW   = "114.22912"
+	A    = "13.9346"
+	B    = "3123.12"
+	C    = "209.635"
+	CH3	 = "2"
+	CH2	 = "6"
+}
+{
+	name = "C9 (nonane)"
+	MW   = "128.2558"
+	A    = "13.959307"
+	B    = "3293.564758"
+	C    = "201.795"
+	CH3	 = "2"
+	CH2	 = "7"
+}
+{
+	name = "C10 (decane)"
+	MW   = "142.28248"
+	A    = "13.99642467"
+	B    = "3456.797317"
+	C    = "194.48"
+	CH3	 = "2"
+	CH2	 = "8"
+}
+{
+	name = "C11 (undecane)"
+	MW   = "156.30916"
+	A    = "14.04954531"
+	B    = "3620.762099"
+	C    = "188.022"
+	CH3	 = "2"
+	CH2	 = "9"
+}
+{
+	name = "C12 (dodecane)"
+	MW   = "170.33584"
+	A    = "14.05841026"
+	B    = "3743.837575"
+	C    = "180.311"
+	CH3	 = "2"
+	CH2	 = "10"
+}
+{
+	name = "C13 (tridecane)"
+	MW   = "184.36252"
+	A    = "14.1109092"
+	B    = "3889.280362"
+	C    = "174.284"
+	CH3	 = "2"
+	CH2	 = "11"
+}
+{
+	name = "C14 (tetradecane)"
+	MW   = "198.3892"
+	A    = "14.13177062"
+	B    = "4005.629987"
+	C    = "167.534"
+	CH3	 = "2"
+	CH2	 = "12"
+}
+{
+	name = "C15 (pentadecane)"
+	MW   = "212.41588"
+	A    = "14.15940164"
+	B    = "4120.839832"
+	C    = "161.291"
+	CH3	 = "2"
+	CH2	 = "13"
+}
+{
+	name = "C16 (cetane)"
+	MW   = "226.44256"
+	A    = "14.21413409"
+	B    = "4249.816834"
+	C    = "156.096"
+	CH3	 = "2"
+	CH2	 = "14"
+}
+{
+	name = "C17 (heptadecane)"
+	MW   = "240.46924"
+	A    = "14.6994"
+	B    = "4669.9"
+	C    = "161.086"
+	CH3	 = "2"
+	CH2	 = "15"
+}
+{
+	name = "C18 (octadecane)"
+	MW   = "254.49592"
+	A    = "15.0497"
+	B    = "5056.24"
+	C    = "168.564"
+	CH3	 = "2"
+	CH2	 = "16"
+}
+{
+	name = "C19 (nonadecane)"
+	MW   = "268.5226"
+	A    = "14.7703"
+	B    = "5004.71"
+	C    = "163.227"
+	CH3	 = "2"
+	CH2	 = "17"
+}
+{
+	name = "C20 (eicosane)"
+	MW   = "282.54928"
+	A    = "14.7405"
+	B    = "5085.31"
+	C    = "158.612"
+	CH3	 = "2"
+	CH2	 = "18"
+}
+{
+	name = "Ethyl acetate"
+	MW   = "88.10472"
+	A    = "14.34070719"
+	B    = "2868.334856"
+	C    = "217.961"
+	CH3COO = "1"
+	CH2	 = "1"
+	CH3	 = "1"
+}
+{
+	name = "n-Propyl acetate"
+	MW   = "102.1314"
+	A    = "14.6116"
+	B    = "3240.92"
+	C    = "222.76"
+	CH3COO = "1"
+	CH2	 = "2"
+	CH3  = "1"
+}
+{
+	name = "n-Butyl acetate"
+	MW   = "116.15808"
+	A    = "14.667"
+	B    = "3496.21"
+	C    = "222.077"
+	CH3COO = "1"
+	CH2	 = "3"
+	CH3  = "1"
+}
+{
+	name = "Acetone"
+	MW   = "58.07904"
+	A    = "14.3145"
+	B    = "2756.22"
+	C    = "228.06"
+	CH3CO = "1"
+	CH3  = "1"
+}
+{
+	name = "Methyl ethyl ketone"
+	MW   = "72.10572"
+	A    = "14.1334"
+	B    = "2838.24"
+	C    = "218.69"
+	CH3CO = "1"
+	CH2  = "1"
+	CH3  = "1"
+}
+{
+	name = "Ethoxy ethanol"
+	MW   = "90.1204"
+	A    = "17.3172"
+	B    = "4916.75"
+	C    = "252.03"
+	C2H5O2 = "1"
+	CH2    = "1"
+	CH3	   = "1"
+}
+{
+	name = "Cyclohexanol"
+	MW   = "100.15908"
+	A    = "14.547"
+	B    = "3258.77"
+	C    = "168.37"
+	CH2	 = "5"
+	CH 	 = "1"
+	OH   = "1"
+}
+{
+	name = "Methanol"
+	MW   = "32.04136"
+	A    = "16.5785"
+	B    = "3638.27"
+	C    = "239.5"
+	CH3OH = "1"
+}
+{
+	name = "Ethanol"
+	MW   = "46.06804"
+	A    = "16.8958"
+	B    = "3795.17"
+	C    = "230.918"
+	CH3  = "1"
+	CH2  = "1"
+	OH   = "1"
+}
+{
+	name = "Isopropanol"		~ isopropanol is a bit more volatile than n-propanol (branched vs straight chain)
+	MW   = "60.09472"
+	A    = "16.6796"
+	B    = "3640.2"
+	C    = "219.61"
+	CH3  = "2"
+	CH   = "1"
+	OH   = "1"
+}
+{
+	name = "Ethylene glycol"
+	MW	 = "62.07"
+	A	 = "20.3109"
+	B	 = "7243.61"
+	C	 = "-8.90400"
+	DOH	 = "1"
+	vap	 = "K"
+}
+{
+	name = "H2O"
+	MW   = "18.01468"
+	A    = "16.3872"
+	B    = "3885.7"
+	C    = "230.17"
+	H2O  = "1"
+}
+{
+	name = "Diethyl ether"
+	MW	 = "74.12"
+	A	 = "14.1959"
+	B	 = "2559.20"
+	C	 = "-40.4930"
+	vap  = "K"
+	CH3	 = "2"
+	CH2	 = "1"
+	CH2O = "1"
+}
+{
+	name = "Diethylamine"
+	MW   = "73.139"
+	A    = "11.3436624348"
+	B    = "1343.09097699"		~ strange values, but verified to be correct
+	C    = "144.145"
+	CH3  = "2"
+	CH2  = "1"
+	CH2NH = "1"
+}
+{
+	name = "Nitromethane"
+	MW	 = "61.04"
+	A	 = "15.3705"
+	B	 = "3665.07"
+	C	 = "-33.2310"
+	vap  = "K"
+	CH3NO2 = "1"
+}
+{
+	name = "Phenol"
+	MW	 = "94.11"
+	A	 = "14.9478"
+	B	 = "3751.84"
+	C	 = "-91.7810"
+	vap	 = "K"
+	ACH	 = "5"
+	ACOH = "1"
+}
+{
+	name = "Acetonitrile"
+	MW	 = "41.05"
+	A	 = "15.3562"
+	B	 = "3645.91"
+	C	 = "-15.2630"
+	vap	 = "K"
+	CH3CN = "1"
+}
