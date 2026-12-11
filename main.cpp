@@ -10,18 +10,14 @@ using namespace Gdiplus;
 #pragma comment(lib, "comctl32.lib")
 #pragma comment (lib,"Gdiplus.lib")
 
-#ifdef SUPPRESS_WARNINGS
+#if SUPPRESS_WARNINGS
 #pragma warning( disable : 4047 )		// 'DWORD' differs in levels of indirection from 'BYTE *'
 #pragma warning( disable : 4244 )		// '=': conversion from 'INT' to 'CHAR', possible loss of data
 #pragma warning( disable : 4706 )		// assignment within conditional expression
 #endif
 
 /// globals
-HWND		hParentWnd;
-HINSTANCE	hInstanceApp;
-HANDLE		hHeap;
-LPCTCHAR	pErrorMsg;
-ULONG_PTR	GDIPlusToken;
+InsulatedGlobalMainData gMain;
 
 LPVOID 	memalloc  ( SIZE_T dwBytes );
 LPVOID	memrealloc( SIZE_T dwBytes, LPVOID lpMem, SIZE_T dwOldBytes );
@@ -34,7 +30,7 @@ LPVOID memalloc( SIZE_T dwBytes ) {
 	Assert( !( dwBytes & ( 1<<31 ) ) );
 	Assert( dwBytes > 0 );
 
-#ifdef USE_ALLOCATOR
+#if USE_ALLOCATOR
 	DWORD dwFlags = 0; // HEAP_NO_SERIALIZE | HEAP_ZERO_MEMORY;
 #else
 	DWORD dwFlags = 0; // HEAP_NO_SERIALIZE;
@@ -42,10 +38,10 @@ LPVOID memalloc( SIZE_T dwBytes ) {
 
 	// leaving threading compatibility on - for now.
 	// eventually switch to the game's allocator
-	LPVOID result = HeapAlloc( hHeap, dwFlags, dwBytes );
+	LPVOID result = HeapAlloc( gMain.hHeap, dwFlags, dwBytes );
 	Assert( result );
 
-#ifdef USE_ASSERT
+#if USE_ASSERT
 	// mark uninitialized.
 	if( result )
 		memset( result, 0xCC, dwBytes );
@@ -62,7 +58,7 @@ LPVOID memrealloc( SIZE_T dwBytes, LPVOID lpMem, SIZE_T dwOldBytes ) {
 
 	AssertOnlyParameter( dwOldBytes );
 
-#ifdef USE_ALLOCATOR
+#if USE_ALLOCATOR
 	DWORD dwFlags = HEAP_REALLOC_IN_PLACE_ONLY; // | HEAP_ZERO_MEMORY | HEAP_NO_SERIALIZE;
 #else
 	DWORD dwFlags = HEAP_REALLOC_IN_PLACE_ONLY; // | HEAP_NO_SERIALIZE;
@@ -70,10 +66,10 @@ LPVOID memrealloc( SIZE_T dwBytes, LPVOID lpMem, SIZE_T dwOldBytes ) {
 
 												// leaving threading compatibility on - for now.
 												// eventually switch to the game's allocator
-	LPVOID result = HeapReAlloc( hHeap, dwFlags, lpMem, dwBytes );
+	LPVOID result = HeapReAlloc( gMain.hHeap, dwFlags, lpMem, dwBytes );
 	Assert( !result || result == lpMem );
 
-#ifdef USE_ASSERT
+#if USE_ASSERT
 	// mark new memory uninitialized.
 	if( result && dwBytes > dwOldBytes )
 		memset( ( BYTE* )result + dwOldBytes, 0xCC, dwBytes-dwOldBytes );
@@ -92,13 +88,13 @@ BOOL memfree( SIZE_T dwBytes, LPVOID lpMem ) {
 	if( !lpMem )
 		return TRUE;
 
-#ifdef USE_ALLOCATOR
+#if USE_ALLOCATOR
 	DWORD dwFlags = 0; // HEAP_NO_SERIALIZE;
 #else
 	DWORD dwFlags = 0; // HEAP_NO_SERIALIZE;
 #endif
 
-	BOOL result = HeapFree( hHeap, dwFlags, lpMem );
+	BOOL result = HeapFree( gMain.hHeap, dwFlags, lpMem );
 	Assert( result );
 
 	return result;
@@ -107,8 +103,8 @@ BOOL memfree( SIZE_T dwBytes, LPVOID lpMem ) {
 VOID ErrorBox( LPCTCHAR pmsg ) {
 
 	if( pmsg == NULL ) {
-		if( pErrorMsg != NULL )
-			pmsg = pErrorMsg;
+		if( gMain.pErrorMsg != NULL )
+			pmsg = gMain.pErrorMsg;
 		else pmsg = TEXT( "Unknown error" );
 	}
 
@@ -124,7 +120,7 @@ static VOID Shutdown( BOOL error, LPCTCHAR pmsg ) {
 	UI_Shutdown( );
 	UNIFAC_Shutdown( );
 
-	GdiplusShutdown( GDIPlusToken );
+	GdiplusShutdown( gMain.GDIPlusToken );
 }
 
 /*
@@ -134,10 +130,10 @@ INT WINAPI wWinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 	UNREFERENCED_PARAMETER( hPrevInstance );
 	UNREFERENCED_PARAMETER( lpCmdLine );
 
-	hParentWnd		= NULL;
-	hInstanceApp	= _hInstance;
-	hHeap			= GetProcessHeap( );
-
+	gMain.hParentWnd		= NULL;
+	gMain.hInstanceApp	= _hInstance;
+	gMain.hHeap			= GetProcessHeap( );
+	
 	MSG                 msg;
 	WNDCLASS            wndClass;
 	GdiplusStartupInput gdiplusStartupInput;		// default constructed
@@ -147,7 +143,7 @@ INT WINAPI wWinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 		ErrorBox( TEXT( "DPI error" ) );
 		return 0;
 	}
-	if( GdiplusStartup( &GDIPlusToken, &gdiplusStartupInput, NULL) != Status::Ok ) {
+	if( GdiplusStartup( &gMain.GDIPlusToken, &gdiplusStartupInput, NULL) != Status::Ok ) {
 		ErrorBox( TEXT( "GDI error" ) );
 		return 0;
 	}
@@ -161,7 +157,7 @@ INT WINAPI wWinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 	wndClass.lpfnWndProc    = UI_WndProc;		// let UI handle all messages
 	wndClass.cbClsExtra     = 0;
 	wndClass.cbWndExtra     = 0;
-	wndClass.hInstance      = hInstanceApp;
+	wndClass.hInstance      = gMain.hInstanceApp;
 	wndClass.hIcon          = LoadIcon(NULL, IDI_APPLICATION);
 	wndClass.hCursor        = LoadCursor(NULL, IDC_ARROW);
 	wndClass.hbrBackground  = NULL; // (HBRUSH)GetStockObject(WHITE_BRUSH);
@@ -170,17 +166,17 @@ INT WINAPI wWinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 
 	RegisterClass(&wndClass);
 
-	hParentWnd = CreateWindow(
+	gMain.hParentWnd = CreateWindow(
 		wndClass.lpszClassName,   // window class name
 		TEXT("UNIFAC batch distillation"),  // window caption
 		WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,      // window style
 		CW_USEDEFAULT,            // initial x position
 		CW_USEDEFAULT,            // initial y position
-		CW_USEDEFAULT,            // initial x size
+		CW_USEDEFAULT,            // initial x size (smaller than the minimum we specify)
 		CW_USEDEFAULT,            // initial y size
 		NULL,                     // parent window handle
 		NULL,                     // window menu handle
-		hInstanceApp,                // program instance handle
+		gMain.hInstanceApp,		  // program instance handle
 		NULL);                    // creation parameters
 
 	BOOL error = TRUE;
@@ -197,8 +193,8 @@ INT WINAPI wWinMain(HINSTANCE _hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 		return 0;
 	}
 
-	ShowWindow(hParentWnd, iCmdShow);
-	UpdateWindow(hParentWnd);
+	ShowWindow(gMain.hParentWnd, iCmdShow);
+	UpdateWindow(gMain.hParentWnd);
 
 	while(GetMessage(&msg, NULL, 0, 0))
 	{

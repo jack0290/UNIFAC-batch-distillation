@@ -18,7 +18,7 @@ extern "C" {
 /*
 	Declarations
 */
-#ifdef _DEBUG
+#if _DEBUG
 #define USE_ASSERT		TRUE		// for assertions that are otherwise wasteful computation.
 
 #define DebugOnlyParameter( Parameter )
@@ -28,7 +28,7 @@ extern "C" {
 #define ReleaseOnlyParameter( Parameter )	
 #endif
 
-#ifdef USE_ASSERT
+#if USE_ASSERT
 #define AssertOnlyParameter( Parameter )
 #else
 #define AssertOnlyParameter( Parameter )	UNREFERENCED_PARAMETER( Parameter )
@@ -38,20 +38,19 @@ extern "C" {
 #define stackalloc( ... ) 	_alloca( __VA_ARGS__ )
 #define stackfree( ... ) 	( VOID )( __VA_ARGS__ )
 #define debugbreak			__debugbreak
-#define cacheline			__declspec( align( 64 ) )
 
 #define SUPPRESS_WARNINGS	TRUE
 #else
 #error compiler not supported
 #endif
 
-#ifdef USE_ASSERT
+#if USE_ASSERT
 #define Assert( ... ) assert( __VA_ARGS__ )
 #else
 #define Assert( ... )
 #endif
 
-#ifdef UNICODE
+#if UNICODE
 	typedef _NullNull_terminated_ WCHAR* LPTCHAR;
 	typedef _NullNull_terminated_ CONST WCHAR* LPCTCHAR;
 #else
@@ -74,11 +73,21 @@ extern VOID		ErrorBox  ( LPCTCHAR pmsg );
 #define CopyTerminalBlockNoPadding( RHS, StructName, EndMemberExcluded )							\
 	memcpy( this, &RHS, offsetof( StructName, EndMemberExcluded ) )						// avoid copying around any padding, e.g. to prevent false sharing
 
-extern HWND			hParentWnd;
-extern HINSTANCE	hInstanceApp;
-extern HANDLE		hHeap;
-extern LPCTCHAR		pErrorMsg;
-extern ULONG_PTR	GDIPlusToken;
+#define cacheline 64
+
+// because of the different threads, we have to insulate the data to prevent false sharing
+// otherwise, compiler may place variables near each other in .data
+
+typedef struct {
+	BYTE		pad0[ cacheline ];
+	HANDLE		hHeap;
+	HWND		hParentWnd;
+	HINSTANCE	hInstanceApp;
+	LPCTCHAR	pErrorMsg;
+	ULONG_PTR	GDIPlusToken;
+} InsulatedGlobalMainData;
+
+extern InsulatedGlobalMainData gMain;
 
 /*
 	Function declarations

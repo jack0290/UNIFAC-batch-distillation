@@ -329,6 +329,16 @@
 	H2O  = "1"
 }
 {
+	name = "Dimethyl ether"
+	MW	 = "46.069"
+	A	 = "14.4577"
+	B	 = "2251.50"
+	C	 = "-20.1740"
+	vap  = "K"
+	CH3O = "1"
+	CH3  = "1"
+}
+{
 	name = "Diethyl ether"
 	MW	 = "74.12"
 	A	 = "14.1959"

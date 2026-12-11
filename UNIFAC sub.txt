@@ -64,7 +64,7 @@
 }
 
 {	~ ether
-	CH3O = "1.1450", "1.088"	~ dimethyl ether: 1*CH3 1*CH3CO
+	CH3O = "1.1450", "1.088"	~ dimethyl ether: 1*CH3 1*CH3O
 	CH2O = "0.9183", "0.780"	~ diethyl ether: 2*CH3 1*CH2 1*CH2O
 	CHO  = "0.6908", "0.468"	~ diisopropyl ether: 4*CH3 1*CH 1*CHO
 	THF  = "0.9183", "1.100"	~ tetrahydrofuran: 3*CH2 1*THF

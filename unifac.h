@@ -19,14 +19,21 @@ typedef struct {
 } ComponentPart;
 
 typedef struct {
-	INT mg1, mg2;		// main group indexes
+	PWCHAR str;
+	UINT allocSize;		// allocated size is (len+1) * sizeof( WCHAR)
+} RenderName;
+
+typedef struct {
+	RenderName* sg1, *sg2;	// sub group names
+	INT mg1, mg2;			// main group indexes
 } MissingInteraction;
 
 #define MAX_MISSING_INTERACTIONS	( 8 )		// visualise this many missing interactions
+#define IS_COMPONENT_WATER( IndexedComponentPtr ) ( fabsf( IndexedComponentPtr->MW - 18.01468f ) < 0.01f )
 
 typedef struct {
 
-	INT input_weight;
+	INT input_weight;	// (false sharing here)
 	FLOAT MW;
 	FLOAT A,B,C;	// antoine, with optional extension terms below
 	FLOAT D_x_lnT;	//	D*ln(T)
@@ -40,15 +47,19 @@ typedef struct {
 
 	FLOAT r,q;					// sum of v_k * R_k of all parts
 	List file_parts;			// FilePart
-	PWCHAR name;				// on the heap
-	UINT bytes_name;
+	RenderName name;			// on the heap
 
 	struct CachedBP* uit_bp;	// UI thread
 	struct CachedBP* simt_bp;	// simulation thread
 } IndexedComponent;
 
 typedef struct CachedBP {
-	FLOAT P, bpDegC_Or_K;		// user defines the units
+	FLOAT P, bpDegC_Or_K;		// user defines the boiling point units
+	FLOAT polarity;				// K/(g/mol)
+	
+	// the polarity value of water is 20
+	// for organics, it ranges between 3 (chlorinated solvents) to 10 (methanol)
+
 } CachedBP;
 
 typedef struct {
@@ -58,11 +69,17 @@ typedef struct {
 typedef struct {
 	IndexedComponent* data;
 	SimulatedPart* simulated_parts;
-	FLOAT mols, x_i, backupMols;
+	FLOAT mols, bulk_x_i, backupMols;	
 	FLOAT y_i;			// temporary, used for storing predicted vapour composition
 } SimulatedComponent;
 
 #define SIMULATION_PENDING_SHUTDOWN ( UINT_MAX )
+
+typedef enum {
+	MODEL_IDEAL = 0,
+	MODEL_UNIFAC,
+	MODEL_COUNT
+} ThermoModel;
 
 typedef enum {
 	COMPUTE_UNIFAC_SIMULATION	= ( 1<<0 ),
@@ -76,19 +93,25 @@ typedef enum {
 } RequestedComputation;
 
 /// threaded values
-extern SRWLOCK	ReqSimulationLock;
-extern UINT		ReqSimulation;				// counter, increments when simulation changes requiring recomputation
-extern FLOAT	ReqSimP;					// pressure of simulation
-extern INT		ReqCOI;						// computed component of interest (not the selected one, which the ui handles)
-extern UINT		ReqPlates;					// number of ideal stages
-extern RequestedComputation	ReqCompute;		// can be changed without incrementing ReqSimulation
+typedef struct {
+	BYTE		pad0[ cacheline ];
+	SRWLOCK		ReqSimulationLock;
+	UINT		ReqSimulation;				// counter, increments when simulation changes requiring recomputation
+	FLOAT		ReqSimP;					// pressure of simulation
+	INT			ReqCOI;						// computed component of interest (not the selected one, which the ui handles)
+	UINT		ReqPlates;					// number of ideal stages
+	RequestedComputation ReqCompute;		// can be changed without incrementing ReqSimulation
+	INT			ReqBalanceComponent;
+	BOOL		ReqVLLE, ReqDryOrganics, ReqPureWater;
 
-extern List		Indexed;			// IndexedComponent; only input_weight is under the lock 
-extern INT		BalanceComponent;
+	HANDLE		hSimulationEvent;
+	HANDLE		hSimulationThread;
 
-extern HANDLE hSimulationEvent;
-extern HANDLE hSimulationThread;
-///
+	BYTE		pad1[ cacheline ];			// Indexed itself and contents are largely read only
+	List		Indexed;					// IndexedComponent; only input_weight is under the lock 
+} InsulatedGlobalSimData;
+
+extern InsulatedGlobalSimData gSim;
 
 extern VOID UNIFAC_Entry( );
 extern BOOL UNIFAC_Create( );
@@ -100,5 +123,6 @@ extern VOID UNIFAC_Shutdown( );
 
 extern BOOL UNIFAC_LaunchSimulationThread( );
 extern VOID UNIFAC_CacheComponentBP( IndexedComponent* i, CachedBP* bp, FLOAT P, FLOAT* lnP, BOOL degC );
-extern VOID UNIFAC_UpdateReqCOI( );		// must be called with ReqSimulationLock acquired for write
+extern VOID UNIFAC_UpdateReqCOILocked( INT rawSelectedCOI );				// must be called with ReqSimulationLock acquired for write
+extern VOID UNIFAC_CanUseVLLEOptions( BOOL* poutHasOrganics, BOOL* poutHasWater );	// lock not needed
 #endif

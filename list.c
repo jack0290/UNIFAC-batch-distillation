@@ -1,6 +1,6 @@
 #include "list.h"
 
-#ifdef SUPPRESS_WARNINGS
+#if SUPPRESS_WARNINGS
 #pragma warning( disable : 4047 )		// 'ULONG_PTR' differs in levels of indirection from 'LPVOID'
 #pragma warning( disable : 4022 )		// 'ListStart': pointer mismatch for actual parameter 1
 #endif
@@ -36,7 +36,7 @@ static LPVOID ListStart( LPVOID buffer, UINT type, UINT capacity, UINT size, Lis
 }
 
 static VOID ListAssert( List* list ) {
-#ifdef USE_ASSERT
+#if USE_ASSERT
 	Assert( list );
 
 	ULONG_PTR buffer, memory;

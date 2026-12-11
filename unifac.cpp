@@ -4,7 +4,7 @@
 #include <gdiplus.h>
 using namespace Gdiplus;		// for PointF
 
-#ifdef SUPPRESS_WARNINGS
+#if SUPPRESS_WARNINGS
 #pragma warning( disable : 4244 )		// '=': conversion from 'double' to 'FLOAT', possible loss of data
 #pragma warning( disable : 4389 )		// '==': signed/unsigned mismatch
 #pragma warning( disable : 4018 )		// '<': signed/unsigned mismatch
@@ -12,25 +12,15 @@ using namespace Gdiplus;		// for PointF
 #pragma warning( disable : 4701 )		// potentially uninitialized local variable 'multiple' used
 #endif
 
-#ifdef USE_ASSERT
-//#define UNIFAC_TEST		// enforce test case?
+#if USE_ASSERT
+//#define UNIFAC_TEST	1		// enforce test case?
 #endif
 
-// #define UseBisectionAccel
+// #define UseBisectionAccel 1	// pending benchmark to see if this actually improves rate of convergence
+#define MaxAccuracy	1			// enforce very low tolerances/high iteration counts?
 
 /// globals
-SRWLOCK ReqSimulationLock;
-UINT	ReqSimulation;
-FLOAT	ReqSimP;
-INT		ReqCOI;
-UINT	ReqPlates;
-RequestedComputation ReqCompute;
-
-List	Indexed;		// IndexedComponent
-INT		BalanceComponent;
-
-HANDLE hSimulationEvent;
-HANDLE hSimulationThread;
+InsulatedGlobalSimData gSim;
 
 /// file only
 typedef union {
@@ -84,15 +74,11 @@ typedef struct {
 	GraphLine* dstlwt;
 } DataRecorder;
 
-typedef struct {			// NOTE: temperature dependent tables have two values (numerical derivative)
-	FLOAT J_denom, L_denom;
-	FLOAT* eki, *thetak, *tmk_0, *tmk_1, *bik_0, *bik_1, *sk_0, *sk_1;		// tables
+typedef struct {
 	SimulatedPart* memSimParts;					// not read directly, see UNIFAC_PartitionMemory
+	FLOAT* writeNextMols;						// for VLLE
 	MissingInteraction missing[ MAX_MISSING_INTERACTIONS ];
 	UINT numMissing;
-
-	FLOAT prevBPDeviation;						// deviation from the simple guess
-	FLOAT initialVLEDeviation, initialSimulationDeviation;
 
 	//
 	// components are converted from file space (file_parts) to linear space (MixLinearParts),
@@ -100,10 +86,18 @@ typedef struct {			// NOTE: temperature dependent tables have two values (numeri
 	//
 
 	UINT*			LinearToCompressed;		// to go from linear part to index used for eki, tmk, etc
+	UINT*			CompressedToLinear;		// 
 	ComponentPart*	MixLinearParts;			// sum of v_k for all components in a mixture
 	List			MixCompressedParts;		// ComponentPart; as above
 	List			bytes;					// BYTE; raw memory that is assigned to eki, tmk, etc + simulated->compressed_parts
-} ActivityCache;
+} UNIFACShared;
+
+typedef struct {
+	// NOTE: temperature dependent tables have two values (numerical derivative)
+	FLOAT J_denom, L_denom;
+	FLOAT* eki, *thetak, *tmk_0, *tmk_1, *bik_0, *bik_1, *sk_0, *sk_1;		// tables
+	FLOAT* phase_x_i;
+} UNIFACLiquidPhase;
 
 // file handling
 static INT	GetMaxIndexableMainGroup( );
@@ -116,12 +110,17 @@ static BOOL ReadComponents( );
 
 // solution thermodynamics
 static VOID UNIFAC_PartitionMemory( );
-static VOID UNIFAC_CompositionDependent( );
-static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp );
+static VOID UNIFAC_CompositionDependent( UNIFACLiquidPhase* L );
+static VOID UNIFAC_TemperatureDependent( UNIFACLiquidPhase* L, FLOAT T, BOOL useAltTemp );
+static FLOAT LiquidPhaseActivityCoeff( UNIFACLiquidPhase* L, UINT i, SimulatedComponent* isim, FLOAT T, BOOL useAltTemp );
 static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP );
 static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP );
-static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP );
+static FLOAT UNIFACVLLEBP( FLOAT P, FLOAT lnP, BOOL dryOrganics, BOOL pureWater, FLOAT startTKelvinOpt );
+static FLOAT UNIFACSinglePhaseBP( UNIFACLiquidPhase* L, FLOAT P, FLOAT lnP, FLOAT startTKelvinOpt );
+static VOID NormalizePhaseComposition( UNIFACLiquidPhase* L, FLOAT* liqSumOpt );
 static VOID NormalizeVapourComposition( );
+
+#define UNIFAC_OPT_UNINITALIZED ( -1.f )		// for optional parameters into UNIFAC functions, means that it is uninitialised
 
 // shared/for handling visualisation
 static VOID AllocGraphEntries( LineID id, GraphLine* tmp, BOOL altYAxis );
@@ -131,11 +130,11 @@ static VOID FlushGraphLine( GraphPaper* paper, GraphLine* gl );
 static VOID OnAcquireGraphLock( GraphPaper* paper, BOOL* needsClear );
 
 // VLE
-static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearVLE );
+static VOID ComputeVLE( SimulatedComponent* coi, UINT coiIndex, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearVLE );
 
 // simulation
 static VOID RecordData( DataRecorder* dr, FLOAT bpInK, FLOAT mixtureWeight, FLOAT mixtureMols, FLOAT vapourStepWeight );
-static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearDistillation );
+static VOID RunSimulation( SimulatedComponent* coi, UINT coiIndex, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearDistillation );
 
 // setting up before simulation/VLE
 static VOID AddToSimulatedList( IndexedComponent* indexed, FLOAT weight );
@@ -155,40 +154,49 @@ VOID UNIFAC_CacheComponentBP( IndexedComponent* i, CachedBP* bp, FLOAT P, FLOAT*
 #define InteractionInvalidValue	( 1u<<31u )			// -0.f
 #define IsInteractionPresent( InteractionValue )	( ( InteractionValue.ival ) != ( InteractionInvalidValue ) )
 
-static HashMap		SubgroupsLookup;	// SubgroupData*; each value is a ptr to SubgroupData. only used during initialisation
-static List			SubgroupsInternal;	// SubgroupData;  big list of all subgroups
-static NumberToken*	Maingroups;		// a_ij
-static CachedBP*	BPMemory;			// 
+typedef struct {
+//	BYTE pad0[ cacheline ];
+	TCHAR			ErrorBuffer[256];
+	HashMap			SubgroupsLookup;	// SubgroupData*; each value is a ptr to SubgroupData. only used during initialisation
+	List			SubgroupsInternal;	// SubgroupData;  big list of all subgroups
+	NumberToken*	Maingroups;			// a_ij
+	CachedBP*		BPMemory;			// 
+	List			SubgroupsName;		// RenderName
 
-static RequestedComputation SimulationComputed;		// for this simulation (ReqSimulation/LocalSimulation counter), what have we already computed...
-static List			Simulated;						// SimulatedComponent
-static ActivityCache UNIFAC;
+	RequestedComputation SimulationComputed;	// for this simulation (ReqSimulation/LocalSimulation counter), what have we already computed...
+	List				 Simulated;				// SimulatedComponent
+	UNIFACShared		 UNIFAC;
+	UNIFACLiquidPhase	 L0, L1;
 
-static List		GraphLines;						// GraphLine; 
-static List		DistillationLinesPending;		// GraphLine*; lines waiting to be added/replaced in Distillation graph
-static List		VLELinesPending;				// GraphLine*;
+	List		GraphLines;						// GraphLine; 
+	List		DistillationLinesPending;		// GraphLine*; lines waiting to be added/replaced in Distillation graph
+	List		VLELinesPending;				// GraphLine*;
 
-static TCHAR	ErrorBuffer[ 256 ];
-static INT		MainGroup_MaxIndexable;
-static INT		SubGroup_MaxIndexable;
+	INT			MainGroup_MaxIndexable;
+	INT			SubGroup_MaxIndexable;
 
-static UINT		LocalSimulation;
-static FLOAT	LocalPressure;
-static INT		LocalCOI;
-static UINT		LocalPlates;
-static RequestedComputation	LocalCompute;		// ... vs what did the user ask to compute?
+	// thread local copies of the ui settings
+	UINT		LocalSimulation;
+	FLOAT		LocalPressure;
+	INT			LocalCOI;
+	UINT		LocalPlates;
+	RequestedComputation	LocalCompute;		// what did the user ask to compute?
+	BOOL		LocalVLLE, LocalDryOrganics, LocalPureWater;
+} InsulatedLocalSimData;
+
+static InsulatedLocalSimData vars;
 
 static INT GetMaxIndexableMainGroup( ) {
-	Assert( ListSize( &SubgroupsInternal ) > 0 );
+	Assert( ListSize( &vars.SubgroupsInternal ) > 0 );
 	SubgroupData* maxSubData;
-	maxSubData = ListPtr( SubgroupData, &SubgroupsInternal, ListSize( &SubgroupsInternal )-1 );
+	maxSubData = ListPtr( SubgroupData, &vars.SubgroupsInternal, ListSize( &vars.SubgroupsInternal )-1 );
 	
 	return maxSubData->mainGroup;
 }
 
 static INT GetMaxIndexableSubGroup( ) {
-	Assert( ListSize( &SubgroupsInternal ) > 0 );
-	return ListSize( &SubgroupsInternal ) - 1;
+	Assert( ListSize( &vars.SubgroupsInternal ) > 0 );
+	return ListSize( &vars.SubgroupsInternal ) - 1;
 }
 
 #define ReadAsInteger	TRUE
@@ -388,6 +396,7 @@ static BOOL ReadSubGroups( ) {
 	UINT hash;
 	BOOL hashMapOkay;
 	SubgroupData subgroup;
+	RenderName name;
 
 	if( fopen_s( &file, FILE_SUB_GROUPS, "r" ) )
 		return FALSE;
@@ -396,13 +405,13 @@ static BOOL ReadSubGroups( ) {
 	resultOkay	= FALSE;
 	inMainGroup	= FALSE;
 
-	HashMapReserve( &SubgroupsLookup, NULL, 64, TRUE );
+	HashMapReserve( &vars.SubgroupsLookup, NULL, 64, TRUE );
 
 	while( TRUE ) {
 		
 		result = GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), NULL, ReadAsString, ByWhitespace );
 		if( result == TokenEOF ) {
-			resultOkay = ( ListSize( &SubgroupsInternal ) > 0 );
+			resultOkay = ( ListSize( &vars.SubgroupsInternal ) > 0 );
 			break;
 		}
 		if( result != TokenOkay )
@@ -411,8 +420,8 @@ static BOOL ReadSubGroups( ) {
 		// end of main group, advance index
 		if( !strcmp( buffer, "}" ) ) {
 			if( !inMainGroup ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Missing opening {" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Missing opening {" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 			inMainGroup = FALSE;
@@ -423,8 +432,8 @@ static BOOL ReadSubGroups( ) {
 		// start of new main group, but not much to do except error check
 		if( !strcmp( buffer, "{" ) ) {
 			if( inMainGroup ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Missing closing }" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Missing closing }" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 			inMainGroup = TRUE;
@@ -436,8 +445,8 @@ static BOOL ReadSubGroups( ) {
 
 			result = GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num1, ReadAsInteger, ByQuotes );
 			if( ( result != TokenOkay ) || ( num1.ival < index ) || ( num1.ival >= 128 ) ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d when attempting to read index" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d when attempting to read index" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
@@ -448,21 +457,30 @@ static BOOL ReadSubGroups( ) {
 		// down here, it's a sub group label like CH3
 		hash = GetHash( buffer );		// get hash before buffer gets overwritten
 
+		// save off the name, so we can notify about missing group interactions
+		INT len = MultiByteToWideChar( CP_UTF8, 0, buffer, -1, NULL, 0 );
+
+		name.allocSize	= sizeof( WCHAR ) * len;
+		name.str		= ( WCHAR* ) memalloc( name.allocSize );
+
+		MultiByteToWideChar( CP_UTF8, 0, buffer, -1, name.str, len );
+		ListPushBack( &vars.SubgroupsName, 16, LIST_PRIORITY_BACK, &name );
+
 		// fetch relative volume and surface area contributions, but only if we're in a main group
 		if( !inMainGroup || 
 			( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num1, ReadAsFloat, ByQuotes ) != TokenOkay ) ||
 			( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num2, ReadAsFloat, ByQuotes ) != TokenOkay ) )
 		{
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d when attempting to read group contributions" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d when attempting to read group contributions" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
-		hashMapOkay = HashMapAdd( &SubgroupsLookup, hash, ListSize( &SubgroupsInternal ), HashMap_CollisionIsFail );
+		hashMapOkay = HashMapAdd( &vars.SubgroupsLookup, hash, ListSize( &vars.SubgroupsInternal ), HashMap_CollisionIsFail );
 
 		if( !hashMapOkay ) {
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Hash collision" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_SUB_GROUPS " error near line %d. Hash collision" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
@@ -470,7 +488,7 @@ static BOOL ReadSubGroups( ) {
 		subgroup.R_k = num1.fval;
 		subgroup.Q_k = num2.fval;
 
-		ListPushBack( &SubgroupsInternal, 16, LIST_PRIORITY_BACK, &subgroup );
+		ListPushBack( &vars.SubgroupsInternal, 16, LIST_PRIORITY_BACK, &subgroup );
 	}
 
 	if( resultOkay ) {
@@ -478,17 +496,17 @@ static BOOL ReadSubGroups( ) {
 		UINT i, numbuckets;
 		HashEntry* block, *entry;
 
-		numbuckets = SubgroupsLookup.numbuckets;
-		block = SubgroupsLookup.block;
+		numbuckets = vars.SubgroupsLookup.numbuckets;
+		block = vars.SubgroupsLookup.block;
 
-		ShrinkToFit( &SubgroupsInternal, LIST_PRIORITY_BACK );
+		ShrinkToFit( &vars.SubgroupsInternal, LIST_PRIORITY_BACK );
 
 		for( i=0; i<numbuckets; ++i ) {
 			entry = block + i;
 
 			while( TRUE ) {
 				if( entry->hash != HASH_INVALID ) {
-					entry->value = ( INT_PTR ) ListPtrRaw( &SubgroupsInternal, entry->value );
+					entry->value = ( INT_PTR ) ListPtrRaw( &vars.SubgroupsInternal, entry->value );
 				}
 
 				entry = entry->next;
@@ -504,14 +522,15 @@ static BOOL ReadSubGroups( ) {
 		UINT allocLinearToCompressed	= sizeof( UINT ) * ( scount+1 );
 		UINT allocMixLinearParts		= sizeof( ComponentPart ) * ( scount+1 );
 
-		BYTE* memory = ( BYTE* ) memalloc( allocLinearToCompressed + allocMixLinearParts );
+		BYTE* memory = ( BYTE* ) memalloc( allocLinearToCompressed + allocMixLinearParts + allocLinearToCompressed );
 
-		UNIFAC.LinearToCompressed = ( UINT* ) ( memory+0 );
-		UNIFAC.MixLinearParts = ( ComponentPart* ) ( memory+allocLinearToCompressed );		//may aswell merge the alloc
+		vars.UNIFAC.LinearToCompressed = ( UINT* ) ( memory + 0 );
+		vars.UNIFAC.MixLinearParts = ( ComponentPart* ) ( memory + allocLinearToCompressed );		//may aswell merge the alloc
+		vars.UNIFAC.CompressedToLinear = ( UINT* ) ( memory + allocLinearToCompressed + allocMixLinearParts );
 
 		for( i=0; i<scount+1; ++i ) {
-			mixturePart = UNIFAC.MixLinearParts + i;
-			mixturePart->data = *ListPtr( SubgroupData, &SubgroupsInternal, i );			// make a copy
+			mixturePart = vars.UNIFAC.MixLinearParts + i;
+			mixturePart->data = *ListPtr( SubgroupData, &vars.SubgroupsInternal, i );			// make a copy
 			mixturePart->v_k  = 0;
 		}
 	}
@@ -541,13 +560,13 @@ static BOOL ReadMainGroups( ) {
 	UINT numFloats		= ( maxMainGroup+1 ) * ( maxMainGroup+1 );
 
 	// set the globals
-	MainGroup_MaxIndexable = maxMainGroup;
-	SubGroup_MaxIndexable  = maxSubGroup;
+	vars.MainGroup_MaxIndexable = maxMainGroup;
+	vars.SubGroup_MaxIndexable  = maxSubGroup;
 	
-	Maingroups = ( NumberToken* ) memalloc( numFloats * sizeof( NumberToken ) );
+	vars.Maingroups = ( NumberToken* ) memalloc( numFloats * sizeof( NumberToken ) );
 	for( UINT i = 0; i < numFloats; ++i ) {
 		// assume ideal interaction when interaction is not present, but make sure it's flagged by -0.f
-		Maingroups[ i ].ival = InteractionInvalidValue;
+		vars.Maingroups[ i ].ival = InteractionInvalidValue;
 	}	
 
 	UINT numInteractions = 0;
@@ -568,14 +587,14 @@ static BOOL ReadMainGroups( ) {
 		if( ( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num2, ReadAsInteger, ByQuotes ) != TokenOkay ) ||
 			( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num3, ReadAsFloat, ByQuotes ) != TokenOkay ) )
 		{
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_MAIN_GROUPS " error near line %d. Lost track" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_MAIN_GROUPS " error near line %d. Lost track" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
 		if( num1.ival < 0 || num2.ival < 0 || num1.ival > maxMainGroup || num2.ival > maxMainGroup ) {
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_MAIN_GROUPS " error near line %d. Out of range interaction" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_MAIN_GROUPS " error near line %d. Out of range interaction" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
@@ -584,7 +603,7 @@ static BOOL ReadMainGroups( ) {
 			num3.fval = 0.f;
 		}
 
-		Maingroups[ num1.ival * ( maxMainGroup+1 ) + num2.ival ].fval = num3.fval;
+		vars.Maingroups[ num1.ival * ( maxMainGroup+1 ) + num2.ival ].fval = num3.fval;
 		++numInteractions;
 	}
 
@@ -659,9 +678,9 @@ static BOOL ReadComponents( ) {
 	component.input_weight = 0;
 
 	component.r = component.q = 0.f;
-	component.bytes_name = 0;
 	component.hasExt = FALSE;
-	component.name = NULL;
+	component.name.str = NULL;
+	component.name.allocSize = 0;
 	ListConstruct( &component.file_parts, sizeof( FilePart ) );
 
 	part.data = NULL;
@@ -692,7 +711,7 @@ static BOOL ReadComponents( ) {
 
 		result = GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), NULL, ReadAsString, ByWhitespace );
 		if( result == TokenEOF ) {
-			resultOkay = ( ListSize( &Indexed ) > 0 );
+			resultOkay = ( ListSize( &gSim.Indexed ) > 0 );
 			break;
 		}
 		if( result != TokenOkay )
@@ -703,16 +722,16 @@ static BOOL ReadComponents( ) {
 		// make sure file is okay
 		if( hash == CloseBrace ) {
 			if( !inComponent ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing opening {" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing opening {" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 			inComponent = FALSE;
 
 			// end of component, check it's okay and add to list
-			if( ( ListSize( &component.file_parts ) <= 0 ) || ( component.name == NULL ) ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing key component properties" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+			if( ( ListSize( &component.file_parts ) <= 0 ) || ( component.name.str == NULL ) ) {
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing key component properties" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
@@ -720,8 +739,8 @@ static BOOL ReadComponents( ) {
 				component.hasExt = TRUE;
 
 				if( unit_temperature != TUNIT_K ) {
-					_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Extensions require units of K" ), lineCount );
-					pErrorMsg = ErrorBuffer;
+					_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Extensions require units of K" ), lineCount );
+					gMain.pErrorMsg = vars.ErrorBuffer;
 					break;
 				}
 			}
@@ -786,11 +805,11 @@ static BOOL ReadComponents( ) {
 
 			ShrinkToFit( &component.file_parts, LIST_PRIORITY_BACK );
 
-			ListPushBack( &Indexed, 16, LIST_PRIORITY_BACK, &component );
+			ListPushBack( &gSim.Indexed, 16, LIST_PRIORITY_BACK, &component );
 			ListConstruct( &component.file_parts, sizeof( FilePart ) );		// hand off memory
-			component.name = NULL;
+			component.name.str = NULL;
+			component.name.allocSize = 0;
 			component.hasExt = FALSE;
-			component.bytes_name = 0;
 			component.r = component.q = 0.f;
 
 			// best to clear these so errors are obvious, since we don't check here
@@ -806,8 +825,8 @@ static BOOL ReadComponents( ) {
 		}
 		if( hash == OpenBrace ) {
 			if( inComponent ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing closing }" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Missing closing }" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 			inComponent = TRUE;
@@ -817,33 +836,33 @@ static BOOL ReadComponents( ) {
 		// down here, we're trying to process component fields
 		//
 		if( !inComponent ) {
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Unexpected token outside of component braces {}" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Unexpected token outside of component braces {}" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
 		if( hash == name ) {
-			if( component.name || ( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), NULL, ReadAsString, ByQuotes ) != TokenOkay ) ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'name'" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+			if( component.name.str || ( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), NULL, ReadAsString, ByQuotes ) != TokenOkay ) ) {
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'name'" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
 			// GDI uses WCHAR, so have to convert
 			INT len = MultiByteToWideChar( CP_UTF8, 0, buffer, -1, NULL, 0 );
 
-			component.bytes_name = sizeof( WCHAR ) * len;
-			component.name		 = ( WCHAR* ) memalloc( component.bytes_name );
+			component.name.allocSize = sizeof( WCHAR ) * len;
+			component.name.str		 = ( WCHAR* ) memalloc( component.name.allocSize );
 
-			MultiByteToWideChar( CP_UTF8, 0, buffer, -1, component.name, len );
+			MultiByteToWideChar( CP_UTF8, 0, buffer, -1, component.name.str, len );
 			continue;
 		}
 
 		// simple float properties, no duplicate checking
 		if( hash == MW || hash == A || hash == B || hash == C ) {
 			if( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num, ReadAsFloat, ByQuotes ) != TokenOkay ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'MW'" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'MW'" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
@@ -904,8 +923,8 @@ static BOOL ReadComponents( ) {
 			}
 
 			if( errorcase ) {
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'vap'" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'vap'" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
@@ -924,8 +943,8 @@ static BOOL ReadComponents( ) {
 				( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), NULL, ReadAsString, ByQuotes,
 					ConvertToLowerCase, NULL, extSkipChars, ARRAYSIZE( extSkipChars ) ) != TokenOkay ) ) 
 			{
-				_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'ext'" ), lineCount );
-				pErrorMsg = ErrorBuffer;
+				_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'ext'" ), lineCount );
+				gMain.pErrorMsg = vars.ErrorBuffer;
 				break;
 			}
 
@@ -935,8 +954,8 @@ static BOOL ReadComponents( ) {
 			if( hash == ext_ln_t || hash == ext_log10_t ) {
 
 				if( component.D_x_lnT != 0.f ) {
-					_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Too many extensions" ), lineCount );
-					pErrorMsg = ErrorBuffer;
+					_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Too many extensions" ), lineCount );
+					gMain.pErrorMsg = vars.ErrorBuffer;
 					break;
 				}
 
@@ -973,22 +992,22 @@ static BOOL ReadComponents( ) {
 					component.H			= exponent;
 				}
 				else {
-					_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Too many extensions" ), lineCount );
-					pErrorMsg = ErrorBuffer;
+					_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d. Too many extensions" ), lineCount );
+					gMain.pErrorMsg = vars.ErrorBuffer;
 					break;
 				}
 
 				continue;
 			}
 
-			_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'ext'" ), lineCount );
-			pErrorMsg = ErrorBuffer;
+			_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d when trying to read property by 'ext'" ), lineCount );
+			gMain.pErrorMsg = vars.ErrorBuffer;
 			break;
 		}
 
 		// has to be a subgroup part
 		{
-			HashEntry* entry  = HashMapFind( &SubgroupsLookup, hash );
+			HashEntry* entry  = HashMapFind( &vars.SubgroupsLookup, hash );
 			if( entry && ( GetNextToken( file, &lineCount, buffer, ARRAYSIZE( buffer ), &num, ReadAsInteger, ByQuotes ) == TokenOkay ) ) {
 				
 				part.data = ( SubgroupData* ) entry->value;
@@ -1006,8 +1025,8 @@ static BOOL ReadComponents( ) {
 		}
 
 		// (could also be some unprocessed remnants, so best to give a generic error message)
-		_stprintf_s( ErrorBuffer, ARRAYSIZE( ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d" ), lineCount );
-		pErrorMsg = ErrorBuffer;
+		_stprintf_s( vars.ErrorBuffer, ARRAYSIZE( vars.ErrorBuffer ), TEXT( FILE_COMPONENTS " error near line %d" ), lineCount );
+		gMain.pErrorMsg = vars.ErrorBuffer;
 		break;
 	}
 
@@ -1015,17 +1034,17 @@ static BOOL ReadComponents( ) {
 	if( resultOkay ) {
 		UINT i, count, allocSize;
 		IndexedComponent* indexed;
-		count = ListSize( &Indexed );
+		count = ListSize( &gSim.Indexed );
 
 		allocSize	= sizeof( CachedBP )*count*2 + 64;
-		BPMemory	= ( CachedBP* ) memalloc( allocSize );
-		memset( BPMemory, 0, allocSize );
+		vars.BPMemory	= ( CachedBP* ) memalloc( allocSize );
+		memset( vars.BPMemory, 0, allocSize );
 
-		CachedBP* uit = BPMemory;
+		CachedBP* uit = vars.BPMemory;
 		CachedBP* simt = ( CachedBP* )( ((UINT_PTR) uit) + sizeof( CachedBP )*count + 64 );		// start at the end of the ui memory + cache line
 
 		for( i=0; i<count; ++i ) {
-			indexed = ListPtr( IndexedComponent, &Indexed, i );
+			indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
 			indexed->uit_bp		= uit + i;
 			indexed->simt_bp	= simt + i;
 		}
@@ -1033,14 +1052,14 @@ static BOOL ReadComponents( ) {
 
 	// we should not have any lingering parts with result okay
 	Assert( !resultOkay || ( component.file_parts.memory == NULL ) );
-	Assert( !resultOkay || ( component.name == NULL ) );
+	Assert( !resultOkay || ( component.name.str == NULL ) );
 
 	ListDeallocate( &component.file_parts );
-	memfree( component.bytes_name, component.name );
+	memfree( component.name.allocSize, component.name.str );
 	
 	// deallocate SubgroupsLookup now we're done with it
-	HashMapDeallocate( &SubgroupsLookup );
-	ShrinkToFit( &Indexed, LIST_PRIORITY_BACK );
+	HashMapDeallocate( &vars.SubgroupsLookup );
+	ShrinkToFit( &gSim.Indexed, LIST_PRIORITY_BACK );
 
 	fclose( file );
 	return resultOkay;
@@ -1052,47 +1071,67 @@ static VOID UNIFAC_PartitionMemory( ) {
 	SimulatedComponent* simulated;
 	IndexedComponent* indexed;
 
-	ListClearMaintainAlloc( &UNIFAC.MixCompressedParts, LIST_PRIORITY_BACK );
+	ListClearMaintainAlloc( &vars.UNIFAC.MixCompressedParts, LIST_PRIORITY_BACK );
 
 	// build the compressed parts
-	for( i=0; i<SubGroup_MaxIndexable+1; ++i ) {
-		ComponentPart* mixture = UNIFAC.MixLinearParts + i;
+	for( i=0; i<vars.SubGroup_MaxIndexable+1; ++i ) {
+		ComponentPart* mixture = vars.UNIFAC.MixLinearParts + i;
 		if( mixture->v_k > 0 ) {
-			UNIFAC.LinearToCompressed[ i ] = ListSize( &UNIFAC.MixCompressedParts );
-			ListPushBack( &UNIFAC.MixCompressedParts, 8, LIST_PRIORITY_BACK, mixture );
+			vars.UNIFAC.LinearToCompressed[ i ] = ListSize( &vars.UNIFAC.MixCompressedParts );
+			vars.UNIFAC.CompressedToLinear[ ListSize( &vars.UNIFAC.MixCompressedParts ) ] = i;
+			ListPushBack( &vars.UNIFAC.MixCompressedParts, 8, LIST_PRIORITY_BACK, mixture );
 		}
 	}
 
-	simcount = ListSize( &Simulated );
-	subgroups = ListSize( &UNIFAC.MixCompressedParts );
+	simcount = ListSize( &vars.Simulated );
+	subgroups = ListSize( &vars.UNIFAC.MixCompressedParts );
 
 	// partition memory
 	{
-		ListClearMaintainAlloc( &UNIFAC.bytes, LIST_PRIORITY_BACK );
+		ListClearMaintainAlloc( &vars.UNIFAC.bytes, LIST_PRIORITY_BACK );
 
+		UINT phase_x_i = sizeof( FLOAT ) * simcount;
 		UINT eki = sizeof( FLOAT) * ( simcount * subgroups );
 		UINT thetak = sizeof( FLOAT ) * ( subgroups );
 		UINT tmk = sizeof( FLOAT) * ( subgroups * subgroups );
 		UINT bik = sizeof( FLOAT) * ( subgroups * simcount );
 		UINT sk	 = sizeof( FLOAT ) * ( subgroups );
+
 		UINT simPartsMem = sizeof( SimulatedPart ) * ( simcount * subgroups );
+		UINT writeNextMem = sizeof( FLOAT ) * ( simcount );
 
-		UINT sum = eki + thetak + tmk*2 + bik*2 + sk*2 + simPartsMem;		// *2 for temperature dependant
+		CONST UINT numLiquidPhases = 2;
+		UINT sum = numLiquidPhases * (phase_x_i + eki + thetak + tmk*2 + bik*2 + sk*2) + simPartsMem + writeNextMem;		// *2 for temperature dependant
 
-		ListReserve( &UNIFAC.bytes, sum, LIST_PRIORITY_BACK, FALSE );
-		UNIFAC.bytes.size = sum;
+		ListReserve( &vars.UNIFAC.bytes, sum, LIST_PRIORITY_BACK, FALSE );
+		vars.UNIFAC.bytes.size = sum;
 
 		UINT ptr = 0;
 
-		UNIFAC.eki = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) );	ptr += eki;
-		UNIFAC.thetak = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += thetak;
-		UNIFAC.tmk_0 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += tmk;
-		UNIFAC.tmk_1 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += tmk;
-		UNIFAC.bik_0 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += bik;
-		UNIFAC.bik_1 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += bik;
-		UNIFAC.sk_0 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += sk;
-		UNIFAC.sk_1 = ( FLOAT* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += sk;
-		UNIFAC.memSimParts = ( SimulatedPart* )( ListPtr( BYTE, &UNIFAC.bytes, ptr ) ); ptr += simPartsMem;
+		// with no VLLE, we will just use L0
+		// so for better placement of L0 and memSimParts, assign L1 first
+		vars.L1.phase_x_i = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );	ptr += phase_x_i;
+		vars.L1.eki = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );	ptr += eki;
+		vars.L1.thetak = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += thetak;
+		vars.L1.tmk_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += tmk;
+		vars.L1.tmk_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += tmk;
+		vars.L1.bik_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += bik;
+		vars.L1.bik_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += bik;
+		vars.L1.sk_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += sk;
+		vars.L1.sk_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += sk;
+
+		vars.L0.phase_x_i = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );	ptr += phase_x_i;
+		vars.L0.eki = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );	ptr += eki;
+		vars.L0.thetak = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += thetak;
+		vars.L0.tmk_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += tmk;
+		vars.L0.tmk_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += tmk;
+		vars.L0.bik_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += bik;
+		vars.L0.bik_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += bik;
+		vars.L0.sk_0 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += sk;
+		vars.L0.sk_1 = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) ); ptr += sk;
+
+		vars.UNIFAC.memSimParts = ( SimulatedPart* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );	ptr += simPartsMem;
+		vars.UNIFAC.writeNextMols = ( FLOAT* )( ListPtr( BYTE, &vars.UNIFAC.bytes, ptr ) );			ptr += writeNextMem;
 
 		Assert( ptr==sum );
 	}
@@ -1102,22 +1141,22 @@ static VOID UNIFAC_PartitionMemory( ) {
 		UINT j, fileCount;
 		List* fileList;
 
-		memset( UNIFAC.memSimParts, 0, simcount * subgroups * sizeof( SimulatedPart ) );
-		CONST SubgroupData* subdata0			= ListPtr( SubgroupData, &SubgroupsInternal, 0 );
+		memset( vars.UNIFAC.memSimParts, 0, simcount * subgroups * sizeof( SimulatedPart ) );
+		CONST SubgroupData* subdata0			= ListPtr( SubgroupData, &vars.SubgroupsInternal, 0 );
 
 		for( i=0; i<simcount; ++i ) {
-			simulated = ListPtr( SimulatedComponent, &Simulated, i );
+			simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 			indexed = simulated->data;
 
 			fileList = &indexed->file_parts;
 			fileCount = ListSize( fileList );
 
-			SimulatedPart* simparts = UNIFAC.memSimParts + i * subgroups;
+			SimulatedPart* simparts = vars.UNIFAC.memSimParts + i * subgroups;
 
 			for( j=0; j<fileCount; ++j ) {
 				FilePart* part			= ListPtr( FilePart, fileList, j );
 				UINT linearIndex		= part->data - subdata0;
-				UINT compressedIndex	= UNIFAC.LinearToCompressed[ linearIndex ];
+				UINT compressedIndex	= vars.UNIFAC.LinearToCompressed[ linearIndex ];
 
 				// right now,just storing counts
 				simparts[ compressedIndex ].v_k= part->v_k;
@@ -1132,25 +1171,29 @@ static VOID UNIFAC_PartitionMemory( ) {
 		UINT m,k;
 		INT maxMainGroup;
 		
-		UNIFAC.numMissing	= 0;
+		vars.UNIFAC.numMissing	= 0;
 		maxMainGroup		= GetMaxIndexableMainGroup( );
 
 		for( m=0; m<subgroups; ++m ) {
-			INT mpart = ListPtr( ComponentPart, &UNIFAC.MixCompressedParts, m )->data.mainGroup;
+			ComponentPart* pm	= ListPtr( ComponentPart, &vars.UNIFAC.MixCompressedParts, m );
+			INT mpart			= pm->data.mainGroup;
 
 			for( k=0; k<subgroups; ++k ) {
-				INT kpart  = ListPtr( ComponentPart, &UNIFAC.MixCompressedParts, k )->data.mainGroup;
+				ComponentPart* pk = ListPtr( ComponentPart, &vars.UNIFAC.MixCompressedParts, k );
+				INT kpart		  = pk->data.mainGroup;
 
-				if( !IsInteractionPresent( Maingroups[ mpart * ( maxMainGroup+1 ) + kpart ] ) ) {
+				if( !IsInteractionPresent( vars.Maingroups[ mpart * ( maxMainGroup+1 ) + kpart ] ) ) {
 
-					if( UNIFAC.numMissing < ARRAYSIZE( UNIFAC.missing ) ) {
-						MissingInteraction* missing = UNIFAC.missing + UNIFAC.numMissing;
+					if( vars.UNIFAC.numMissing < ARRAYSIZE( vars.UNIFAC.missing ) ) {
+						MissingInteraction* missing = vars.UNIFAC.missing + vars.UNIFAC.numMissing;
 
+						missing->sg1 = ListPtr( RenderName, &vars.SubgroupsName, vars.UNIFAC.CompressedToLinear[ m ] );
+						missing->sg2 = ListPtr( RenderName, &vars.SubgroupsName, vars.UNIFAC.CompressedToLinear[ k ] );
 						missing->mg1 = mpart;
 						missing->mg2 = kpart;
 					}
 
-					++UNIFAC.numMissing;
+					++vars.UNIFAC.numMissing;
 				}
 			}
 		}
@@ -1158,33 +1201,33 @@ static VOID UNIFAC_PartitionMemory( ) {
 }
 
 /// simulation functions now
-static VOID UNIFAC_CompositionDependent( ) {		// all the temperature independent parameters
+static VOID UNIFAC_CompositionDependent( UNIFACLiquidPhase* L ) {		// all the temperature independent parameters
 	
 	UINT j,k,simcount, subgroups;
 	SimulatedComponent* simulated;
 	IndexedComponent* indexed;
 
-	simcount = ListSize( &Simulated );
-	subgroups = ListSize( &UNIFAC.MixCompressedParts );
+	simcount = ListSize( &vars.Simulated );
+	subgroups = ListSize( &vars.UNIFAC.MixCompressedParts );
 
-	UNIFAC.J_denom = 0.f;
-	UNIFAC.L_denom = 0.f;
+	L->J_denom = 0.f;
+	L->L_denom = 0.f;
 
 	for( j=0; j<simcount; ++j ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, j );
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, j );
 		indexed   = simulated->data;
 
-		FLOAT x_i = simulated->x_i;
+		FLOAT x_i = L->phase_x_i[ j ];
 
-		UNIFAC.J_denom += x_i * indexed->r;
-		UNIFAC.L_denom += x_i * indexed->q;
+		L->J_denom += x_i * indexed->r;
+		L->L_denom += x_i * indexed->q;
 
 		SimulatedPart* simparts = simulated->simulated_parts;
 
 		for( k=0; k<subgroups; ++k ) {
-			ComponentPart* part = ListPtr( ComponentPart, &UNIFAC.MixCompressedParts, k );
+			ComponentPart* part = ListPtr( ComponentPart, &vars.UNIFAC.MixCompressedParts, k );
 			
-			FLOAT* eki	= UNIFAC.eki + j*subgroups + k;
+			FLOAT* eki	= L->eki + j*subgroups + k;
 			FLOAT val	= simparts[ k ].v_k * part->data.Q_k / indexed->q;
 			*eki		= val;
 		}
@@ -1197,53 +1240,53 @@ static VOID UNIFAC_CompositionDependent( ) {		// all the temperature independent
 		denominator = 0.f;
 
 		for( j=0; j<simcount; ++j ) {
-			simulated = ListPtr( SimulatedComponent, &Simulated, j );
+			simulated = ListPtr( SimulatedComponent, &vars.Simulated, j );
 			indexed   = simulated->data;
 
-			FLOAT product = simulated->x_i * indexed->q;
-			FLOAT* eki	  = UNIFAC.eki + j*subgroups + k;
+			FLOAT product = L->phase_x_i[ j ] * indexed->q;
+			FLOAT* eki	  = L->eki + j*subgroups + k;
 
 			numerator += product * ( *eki );
 			denominator += product;
 		}
 
-		FLOAT* thetak = UNIFAC.thetak + k;
+		FLOAT* thetak = L->thetak + k;
 		if( fabsf( denominator ) > FLT_EPSILON )
 			 *thetak = numerator / denominator;
 		else *thetak = 0.f;
 	}
 }
 
-static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
+static VOID UNIFAC_TemperatureDependent( UNIFACLiquidPhase* L, FLOAT T, BOOL useAltTemp ) {	//
 
 	UINT m,k, subgroups;
 	INT maxMainGroup;
 	FLOAT T_recip;
 
 	maxMainGroup = GetMaxIndexableMainGroup( );
-	subgroups = ListSize( &UNIFAC.MixCompressedParts );
+	subgroups = ListSize( &vars.UNIFAC.MixCompressedParts );
 	T_recip = 1.f/T;
 
 	FLOAT* base_tmk, *base_bik, *base_sk;
 	if( !useAltTemp ) {
-		base_tmk = UNIFAC.tmk_0;
-		base_bik = UNIFAC.bik_0;
-		base_sk = UNIFAC.sk_0;
+		base_tmk = L->tmk_0;
+		base_bik = L->bik_0;
+		base_sk = L->sk_0;
 	}
 	else {
-		base_tmk = UNIFAC.tmk_1;
-		base_bik = UNIFAC.bik_1;
-		base_sk = UNIFAC.sk_1;
+		base_tmk = L->tmk_1;
+		base_bik = L->bik_1;
+		base_sk = L->sk_1;
 	}
 
 	for( m=0; m<subgroups; ++m ) {
-		INT mpart = ListPtr( ComponentPart, &UNIFAC.MixCompressedParts, m )->data.mainGroup;
+		INT mpart = ListPtr( ComponentPart, &vars.UNIFAC.MixCompressedParts, m )->data.mainGroup;
 
 		for( k=0; k<subgroups; ++k ) {
-			INT kpart  = ListPtr( ComponentPart, &UNIFAC.MixCompressedParts, k )->data.mainGroup;
+			INT kpart  = ListPtr( ComponentPart, &vars.UNIFAC.MixCompressedParts, k )->data.mainGroup;
 			FLOAT* tmk = base_tmk + m*subgroups + k;
 
-			FLOAT amk = Maingroups[ mpart * ( maxMainGroup+1 ) + kpart ].fval;
+			FLOAT amk = vars.Maingroups[ mpart * ( maxMainGroup+1 ) + kpart ].fval;
 			*tmk = expf( -amk * T_recip );
 		}
 	}
@@ -1253,10 +1296,10 @@ static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
 	UINT i, simcount;
 	SimulatedComponent* simulated;
 
-	simcount = ListSize( &Simulated );
+	simcount = ListSize( &vars.Simulated );
 
 	for( i=0; i<simcount; ++i ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, i );
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 
 		for( k=0; k<subgroups; ++k ) {
 			FLOAT sum = 0.f;
@@ -1266,7 +1309,7 @@ static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
 
 			for( m=0; m<subgroups; ++m ) {
 
-				FLOAT* emi = UNIFAC.eki + i*subgroups + m;
+				FLOAT* emi = L->eki + i*subgroups + m;
 				FLOAT* tmk = base_tmk + m*subgroups + k;
 				sum = sum + ( ( *emi ) * ( *tmk ) );
 			}
@@ -1275,7 +1318,7 @@ static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
 		}
 	}
 
-	// finally, sk (thetam is not temp dependent, hence the different order)
+	// finally, sk (thetam is not temp dependent, hence the different order to the reference)
 
 	for( k=0; k<subgroups; ++k ) {
 		FLOAT sum = 0.f;
@@ -1284,7 +1327,7 @@ static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
 
 		for( m=0; m<subgroups; ++m ) {
 
-			FLOAT* thetam = UNIFAC.thetak + m;
+			FLOAT* thetam = L->thetak + m;
 			FLOAT* tmk = base_tmk + m*subgroups + k;
 
 			sum = sum + ( ( *thetam ) * ( *tmk ) );
@@ -1294,7 +1337,7 @@ static VOID UNIFAC_TemperatureDependent( FLOAT T, BOOL useAltTemp ) {	//
 	}
 }
 
-static FLOAT LiquidPhaseActivityCoeff( UINT i, SimulatedComponent* isim, FLOAT T, BOOL useAltTemp ) {
+static FLOAT LiquidPhaseActivityCoeff( UNIFACLiquidPhase* L, UINT i, SimulatedComponent* isim, FLOAT T, BOOL useAltTemp ) {
 	UNREFERENCED_PARAMETER( T );
 
 	IndexedComponent* indexed;
@@ -1305,8 +1348,8 @@ static FLOAT LiquidPhaseActivityCoeff( UINT i, SimulatedComponent* isim, FLOAT T
 	{
 		FLOAT J_i, L_i;
 
-		J_i = indexed->r / UNIFAC.J_denom;
-		L_i = indexed->q / UNIFAC.L_denom;
+		J_i = indexed->r / L->J_denom;
+		L_i = indexed->q / L->L_denom;
 
 		lnY_C = 1.f - J_i + ln( J_i ) - 5.f*indexed->q * ( 1.f - J_i/L_i + ln( J_i/L_i ) );
 	}
@@ -1315,31 +1358,31 @@ static FLOAT LiquidPhaseActivityCoeff( UINT i, SimulatedComponent* isim, FLOAT T
 	FLOAT lnY_R;
 	{
 		UINT k, subgroups;
-		subgroups = ListSize( &UNIFAC.MixCompressedParts );
+		subgroups = ListSize( &vars.UNIFAC.MixCompressedParts );
 
 		FLOAT *base_bik, *base_sk;
 		if( !useAltTemp ) {
-			base_bik = UNIFAC.bik_0;
-			base_sk = UNIFAC.sk_0;
+			base_bik = L->bik_0;
+			base_sk = L->sk_0;
 		}
 		else {
-			base_bik = UNIFAC.bik_1;
-			base_sk = UNIFAC.sk_1;
+			base_bik = L->bik_1;
+			base_sk = L->sk_1;
 		}
 
 		FLOAT sum = 0.f;
 
 		for( k=0; k<subgroups; ++k ){
 
-			FLOAT* thetak	= UNIFAC.thetak + k;
+			FLOAT* thetak	= L->thetak + k;
 			FLOAT* sk		= base_sk + k;
 			FLOAT* bik		= base_bik + i*subgroups + k;
-			FLOAT* eki		= UNIFAC.eki + i*subgroups + k;
+			FLOAT* eki		= L->eki + i*subgroups + k;
 
 			FLOAT ratio = *sk;
-			if( fabsf( ratio ) > FLT_EPSILON )
+			if( ratio > FLT_EPSILON )
 				ratio = *bik / ratio;
-			else ratio = 0.f;
+			else continue;	// causes problems
 
 			FLOAT term = ( *thetak ) * ratio - ( *eki ) * ln( ratio );
 			sum = sum + term;
@@ -1350,6 +1393,53 @@ static FLOAT LiquidPhaseActivityCoeff( UINT i, SimulatedComponent* isim, FLOAT T
 
 	return expf( lnY_C + lnY_R );
 }
+
+#if UseBisectionAccel
+#define EMIT_BISECTION_ACCEL_NEG 		\
+	if( fAccelCounter > 0 ) {			\
+		fAccelCounter = 0;				\
+		frac = 0.5f;					\
+	}									\
+	else {								\
+		--fAccelCounter;				\
+		if( fabsf( fAccelCounter ) > 1.f && frac != 0.9f ) {					\
+			frac = FRemapClamped( fAccelCounter, -2.f, -5.f, 0.6f, 0.9f );		\
+		}								\
+		else {							\
+			Assert( frac == 0.5f || frac == 0.9f );	\
+		}								\
+	}
+
+#define EMIT_BISECTION_ACCEL_POS		\
+	if( fAccelCounter < 0 ) {			\
+		fAccelCounter = 0;				\
+		frac = 0.5f;					\
+	}									\
+	else {								\
+		++fAccelCounter;				\
+		if( fabsf( fAccelCounter ) > 1.f && frac != 0.1f ) {					\
+			frac = FRemapExtrapolate( fAccelCounter, 2.f, 5.f, 0.4f, 0.1f );	\
+		}								\
+		else {							\
+			Assert( frac == 0.5f || frac == 0.1f );	\
+		}								\
+	}
+#else
+#define EMIT_BISECTION_ACCEL_NEG
+#define EMIT_BISECTION_ACCEL_POS
+#endif
+
+#if MaxAccuracy
+#define BPMoveTolerance			0.001f
+#define NumVLENewtonIterations	32
+#define NumVLEBisections		32
+#define NumLLEIterations		32
+#else
+#define BPMoveTolerance			0.2f
+#define NumVLENewtonIterations	8
+#define NumVLEBisections		12
+#define NumLLEIterations		12
+#endif
 
 static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 	UNREFERENCED_PARAMETER( P );
@@ -1375,7 +1465,7 @@ static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 
 	A = A - lnP;
 
-	for( n=0; n<6; ++n ) {
+	for( n=0; n<NumVLENewtonIterations; ++n ) {
 		FLOAT powRes;
 
 		TplusC	= T+C;
@@ -1397,6 +1487,7 @@ static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 			du_dt	= du_dt + GH*powRes/T;
 		}
 
+		// parallel with x axis, have to stop here and do bisection instead
 		if( fabsf( du_dt ) <= FLT_EPSILON )
 			break;
 
@@ -1404,7 +1495,7 @@ static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 		T		= T + deltaT;
 
 		// converged
-		if( fabsf( deltaT ) < 0.25f )
+		if( fabsf( deltaT ) <= BPMoveTolerance )
 			return T;
 	}
 	// down here, it means no convergance
@@ -1419,13 +1510,13 @@ static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 	a = 200.f;
 	b = 700.f;
 
-#ifdef UseBisectionAccel
+#if UseBisectionAccel
 	FLOAT fAccelCounter = 0.f;
 #endif
 
 	// 500 / 2^10 ~= width of 0.5 degC
 
-	for( n=0; n<10; ++n ) {
+	for( n=0; n<NumVLEBisections; ++n ) {
 		T		= a + (b-a)*frac;
 		TplusC	= T+C;
 		u		= A - B/TplusC;
@@ -1442,43 +1533,11 @@ static FLOAT PureComponentBP( IndexedComponent* i, FLOAT P, FLOAT lnP ) {
 		// so, increase or decrease frac (accel counter)
 		if( u < 0.f ) {
 			a = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter > 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				--fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.9f ) {
-					frac = FRemapClamped( fAccelCounter, -2.f, -5.f, 0.6f, 0.9f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.9f );
-				}
-			}
-		#endif 
+			EMIT_BISECTION_ACCEL_NEG
 		}
 		else {
 			b = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter < 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				++fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.1f ) {
-					frac = FRemapExtrapolate( fAccelCounter, 2.f, 5.f, 0.4f, 0.1f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.1f );
-				}
-			}
-		#endif
+			EMIT_BISECTION_ACCEL_POS
 		}
 	}
 
@@ -1498,7 +1557,7 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 	IndexedComponent* i;
 	UINT it, simcount;
 
-	simcount = ListSize( &Simulated );
+	simcount = ListSize( &vars.Simulated );
 
 	FLOAT A, B, C, D, E, F, G, H, EF, GH, TplusC, x_i;
 	FLOAT pureU, puredu_dt, pureFugacity;
@@ -1510,9 +1569,9 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 	// first, calculate an initial guess
 
 	for( it=0; it<simcount; ++it ) {
-		sim = ListPtr( SimulatedComponent, &Simulated, it );
+		sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
 		i	= sim->data;
-		x_i = sim->x_i;
+		x_i = sim->bulk_x_i;
 		if( x_i <= 0.f ) {
 			sim->y_i = 0.f;		// compute this up here, it'll be skipped in the code below.
 			continue;
@@ -1523,18 +1582,18 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 
 	T = guessT;
 
-	for( n=0; n<6; ++n ) {
+	for( n=0; n<NumVLENewtonIterations; ++n ) {
 
 		// fugacity = sum( x_i * Vapour P expression )
-		// derivative = sum( x_i * pure component derivative )
+		// derivative = sum( x_i * pure component derivative dP/dT )
 
 		mixU = -P;
 		mixdu_dt = 0.f;
 
 		for( it=0; it<simcount; ++it ) {
-			sim = ListPtr( SimulatedComponent, &Simulated, it );
+			sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
 			i	= sim->data;
-			x_i = sim->x_i;
+			x_i = sim->bulk_x_i;
 			if( x_i <= 0.f )
 				continue;
 
@@ -1572,15 +1631,17 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 			mixdu_dt	= mixdu_dt + puredu_dt;
 		}
 
+		// parallel with x axis, have to stop here and do bisection instead
+		if( fabsf( mixdu_dt ) <= FLT_EPSILON )
+			break;
+
 		deltaT	= -mixU/mixdu_dt;
 		T		= T + deltaT;
 
 		// converged
 		// (technically composition is outdated)
-		if( fabsf( deltaT ) < 0.25f ) {
-			UNIFAC.prevBPDeviation = T - guessT;
+		if( fabsf( deltaT ) <= BPMoveTolerance )
 			return T;
-		}
 	}
 	// down here, it means no convergance
 
@@ -1594,21 +1655,21 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 	a = guessT - 50.f;
 	b = guessT + 50.f;
 
-#ifdef UseBisectionAccel
+#if UseBisectionAccel
 	FLOAT fAccelCounter = 0.f;
 #endif
 
 	// 100 / 2^7 ~= width of 0.8 degC
 
-	for( n=0; n<10; ++n ) {
+	for( n=0; n<NumVLEBisections; ++n ) {
 		
 		T		= a + (b-a)*frac;
 		mixU	= -P;
 
 		for( it=0; it<simcount; ++it ) {
-			sim = ListPtr( SimulatedComponent, &Simulated, it );
+			sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
 			i	= sim->data;
-			x_i = sim->x_i;
+			x_i = sim->bulk_x_i;
 			if( x_i <= 0.f )
 				continue;
 
@@ -1637,55 +1698,22 @@ static FLOAT IdealSolutionBP( FLOAT P, FLOAT lnP ) {
 		// so, increase or decrease frac (accel counter)
 		if( mixU < 0.f ) {
 			a = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter > 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				--fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.9f ) {
-					frac = FRemapClamped( fAccelCounter, -2.f, -5.f, 0.6f, 0.9f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.9f );
-				}
-			}
-		#endif 
+			EMIT_BISECTION_ACCEL_NEG
 		}
 		else {
 			b = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter < 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				++fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.1f ) {
-					frac = FRemapExtrapolate( fAccelCounter, 2.f, 5.f, 0.4f, 0.1f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.1f );
-				}
-			}
-		#endif
+			EMIT_BISECTION_ACCEL_POS
 		}
 	}
 
 	// just use a simple average here always
 	// (technically composition is outdated)
 	T = (a+b)*0.5f;
-	UNIFAC.prevBPDeviation = T - guessT;
 
 	return T;
 }
 
-static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
+FLOAT UNIFACVLLEBP( FLOAT P, FLOAT lnP, BOOL dryOrganics, BOOL pureWater, FLOAT startTKelvinOpt ) {
 
 	UNREFERENCED_PARAMETER( lnP );
 
@@ -1693,7 +1721,276 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 	IndexedComponent* i;
 	UINT it, simcount;
 
-	simcount = ListSize( &Simulated );
+	simcount = ListSize( &vars.Simulated );
+
+	FLOAT x_i;
+	FLOAT guessT, T;
+
+	guessT = 0.f;
+
+	// first, calculate an initial guess based on bulk composition
+	// also fetch bounds for polarity for an initial estimate at distribution
+
+	FLOAT minPolarity = FLT_MAX, maxPolarity = -FLT_MAX;
+	CachedBP* cache;
+	UINT numComponentsPresent, itWater;
+
+	numComponentsPresent = 0;
+	itWater = UINT_MAX;
+
+	for( it=0; it<simcount; ++it ) {
+		sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+		x_i = sim->bulk_x_i;
+		if( x_i <= 0.f ) {
+			sim->y_i = 0.f;		// do this up here in case we inline some parts of UNIFAC_SinglePhaseBP
+			continue;
+		}
+
+		i		= sim->data;
+		cache	= i->simt_bp;
+
+		++numComponentsPresent;
+		if( IS_COMPONENT_WATER( i ) ) {
+			Assert( itWater == UINT_MAX );
+			itWater = it;
+		}
+
+		guessT += x_i * cache->bpDegC_Or_K;		// (in K)
+
+		minPolarity	= fminf( minPolarity, cache->polarity );
+		maxPolarity = fmaxf( maxPolarity, fminf( 10.f, cache->polarity ) );	
+
+		// water is a bit of an outlier so clamp the upper bound here
+	}
+
+	// no LLE possible, short circuit to single phase
+	if( numComponentsPresent <= 1 ) {
+		// copy into phase
+		for( it=0; it<simcount; ++it ) {
+			sim	= ListPtr( SimulatedComponent, &vars.Simulated, it );
+			vars.L0.phase_x_i[ it ] = sim->bulk_x_i;
+		}
+
+		UNIFAC_CompositionDependent( &vars.L0 );
+		return UNIFACSinglePhaseBP( &vars.L0, P, lnP, startTKelvinOpt );
+	}
+
+	FLOAT totalMolsL0, totalMolsL1, l0, l1;
+	totalMolsL0  = totalMolsL1 = 0.f;
+
+	// trim this, so we don't short circuit with zero denom down below
+	minPolarity -= 0.5f;
+	maxPolarity += 0.5f;
+
+	// now guess a component distribution
+	// take L0 as the less polar phase
+	for( it=0; it<simcount; ++it ) {
+
+		// default this to zero so we're not constantly writing the same thing
+		vars.UNIFAC.writeNextMols[ it ] = 0.f;
+
+		sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+		x_i = sim->bulk_x_i;
+		if( x_i <= 0.f ) {
+			vars.L0.phase_x_i[ it ] = 0.f;
+			vars.L1.phase_x_i[ it ] = 0.f;
+			continue;
+		}
+
+		i		= sim->data;
+		cache	= i->simt_bp;
+
+		FLOAT frac;
+		if( it == itWater ) {
+			if( dryOrganics ) {
+				l0 = 0.f;		// no water in organic phase
+				l1 = x_i;		// all water in polar phase
+			}
+			else {
+				frac = FRemapClamped( cache->polarity, minPolarity, maxPolarity, 1.f, 0.f );
+				l0	 = x_i * frac;
+				l1	 = x_i * (1.f - frac);
+			}
+		}
+		else {		// component is organic
+			if( pureWater ) {
+				l0 = x_i;	
+				l1 = 0.f;		// no organics in water phase
+			}
+			else {
+				frac = FRemapClamped( cache->polarity, minPolarity, maxPolarity, 1.f, 0.f );
+				l0	 = x_i * frac;
+				l1	 = x_i * (1.f - frac);
+			}
+		}
+
+		vars.L0.phase_x_i[ it ] = l0;
+		vars.L1.phase_x_i[ it ] = l1;
+
+		totalMolsL0 += l0;
+		totalMolsL1 += l1;
+	}
+
+	NormalizePhaseComposition( &vars.L0, &totalMolsL0 );
+	NormalizePhaseComposition( &vars.L1, &totalMolsL1 );
+
+	if( startTKelvinOpt == UNIFAC_OPT_UNINITALIZED )
+		 T = guessT;
+	else T = startTKelvinOpt;
+
+	UINT n, nLLE;
+
+	//
+	// calculate LLE at temperature, calculate b.p (same for each phase), repeat LLE at new temperature, etc.
+	//
+
+	for( n=0; n<NumVLENewtonIterations; ++n ) {
+
+		// calculate LLE at this temperature
+		//
+		// solution method taken from Chemical Thermodynamics for Process Simulation,
+		// which also states that a trivial solution is converged to outside of two phase region
+		//
+		for( nLLE = 0; nLLE < NumLLEIterations; ++nLLE ) {
+
+			UNIFAC_CompositionDependent( &vars.L0 );
+			UNIFAC_TemperatureDependent( &vars.L0, T, FALSE );
+
+			UNIFAC_CompositionDependent( &vars.L1 );
+			UNIFAC_TemperatureDependent( &vars.L1, T, FALSE );
+
+			for( it=0; it<simcount; ++it ) {
+				sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+				x_i = sim->bulk_x_i;
+				if( x_i <= 0.f )
+					continue;
+
+				if( it == itWater ) {
+					if( dryOrganics ) {
+						// vars.UNIFAC.writeNextMols[ it ] = 0.f; // l0 already default inited to zero near the start of this function
+						continue;
+					}
+					// with dryOrganics only, water will be partioned between both phases, but organics are excluded from water phase
+					// (i.e. fall through)
+				}
+				else {
+					if( pureWater ) {
+						vars.UNIFAC.writeNextMols[ it ] = x_i;
+						continue;
+					}
+					// likewise
+				}
+
+				FLOAT l0ActivityCoeff = LiquidPhaseActivityCoeff( &vars.L0, it, sim, T, FALSE );
+				FLOAT l1ActivityCoeff = LiquidPhaseActivityCoeff( &vars.L1, it, sim, T, FALSE );
+
+//				FLOAT l0FugacityCoeff = vars.L0.phase_x_i[ it ] * l0ActivityCoeff;
+//				FLOAT l1FugacityCoeff = vars.L1.phase_x_i[ it ] * l1ActivityCoeff;
+
+				FLOAT denom = totalMolsL0 * l1ActivityCoeff;
+				if( denom <= FLT_EPSILON ) {
+					vars.UNIFAC.writeNextMols[ it ] = 0.f;		// in the limit, assume pure
+				}
+				else {
+					l0 = x_i / (1.f + (totalMolsL1 * l0ActivityCoeff) / denom);
+					vars.UNIFAC.writeNextMols[ it ] = l0;
+				}
+			}
+
+			totalMolsL0 = 0.f;
+			totalMolsL1 = 0.f;
+
+			// now write in the result to the phase mol fractions
+			for( it=0; it<simcount; ++it ) {
+				sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+				x_i = sim->bulk_x_i;
+				if( x_i <= 0.f )
+					continue;
+
+				FLOAT mols = vars.UNIFAC.writeNextMols[ it ];
+				l0 = mols;
+				l1 = x_i - mols;
+
+				vars.L0.phase_x_i[ it ] = l0;
+				vars.L1.phase_x_i[ it ] = l1;
+
+				totalMolsL0 += l0;
+				totalMolsL1 += l1;
+			}
+
+			NormalizePhaseComposition( &vars.L0, &totalMolsL0 );
+			NormalizePhaseComposition( &vars.L1, &totalMolsL1 );
+		}
+
+		BOOL isSolutionTrivial = TRUE;
+		FLOAT minPresentInL0 = FLT_MAX, minPresentInL1 = FLT_MAX;
+
+		for( it=0; it<simcount; ++it ) {
+			sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+			x_i = sim->bulk_x_i;
+			if( x_i <= 0.f )
+				continue;
+
+			l0 = vars.L0.phase_x_i[ it ];
+			l1 = vars.L1.phase_x_i[ it ];
+
+			// see if LLE is predicted or we converged on a trivial solution
+			if( isSolutionTrivial )
+				isSolutionTrivial = fabsf( l0 - l1 ) < 0.005f;
+
+			if( l0 > FLT_EPSILON )
+				minPresentInL0 = fminf( minPresentInL0, l0 );
+			if( l1 > FLT_EPSILON )
+				minPresentInL1 = fminf( minPresentInL1, l1 );
+		}
+
+		// not mentioned in the reference, but sometimes in a single phase region, a solution where one phase is empty is converged on
+		if( isSolutionTrivial || ( minPresentInL0 == FLT_MAX ) || ( minPresentInL1 == FLT_MAX ) ) {
+			// write in bulk composition, outside of two phase region
+			for( it=0; it<simcount; ++it ) {
+				sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+				x_i = sim->bulk_x_i;
+
+				vars.L0.phase_x_i[ it ] = x_i;
+			}
+
+			UNIFAC_CompositionDependent( &vars.L0 );
+			T = UNIFACSinglePhaseBP( &vars.L0, P, lnP, T );
+		}
+
+		// this is really dumb, the products of x_i * gamma_i in each liquid phase is the same, but the results from the more polar phase are more stable
+		else if( TRUE) {
+//			UNIFAC_CompositionDependent( &vars.L0 );
+//			T = UNIFACSinglePhaseBP( &vars.L0, P, lnP, T );
+
+			UNIFAC_CompositionDependent( &vars.L1 );
+			T = UNIFACSinglePhaseBP( &vars.L1, P, lnP, T );
+		}
+
+		// both phases *should* give the same result and it would be best to choose the one that is likely to converge faster
+		// in actuality, the results are different and i don't know why, the liquid fugacities are the same 
+		else if( minPresentInL1 > minPresentInL0 ) {
+			UNIFAC_CompositionDependent( &vars.L1 );
+			T = UNIFACSinglePhaseBP( &vars.L1, P, lnP, T );
+		}
+		else {
+			UNIFAC_CompositionDependent( &vars.L0 );
+			T = UNIFACSinglePhaseBP( &vars.L0, P, lnP, T );
+		}
+	}
+
+	return T;
+}
+
+static FLOAT UNIFACSinglePhaseBP( UNIFACLiquidPhase* L, FLOAT P, FLOAT lnP, FLOAT startTKelvinOpt ) {
+
+	UNREFERENCED_PARAMETER( lnP );
+
+	SimulatedComponent* sim;
+	IndexedComponent* i;
+	UINT it, simcount;
+
+	simcount = ListSize( &vars.Simulated );
 
 	FLOAT A, B, C, D, E, F, G, H, EF, GH, TplusC, x_i;
 	FLOAT pureU, pureFugacity;
@@ -1705,18 +2002,20 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 	// first, calculate an initial guess
 
 	for( it=0; it<simcount; ++it ) {
-		sim = ListPtr( SimulatedComponent, &Simulated, it );
-		i	= sim->data;
-		x_i = sim->x_i;
+		sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
+		x_i = L->phase_x_i[ it ];
 		if( x_i <= 0.f ) {
 			sim->y_i = 0.f;		// compute this up here, it'll be skipped in the code below.
 			continue;
 		}
 
-		guessT += sim->x_i * i->simt_bp->bpDegC_Or_K;		// (in K)
+		i		= sim->data;
+		guessT += x_i * i->simt_bp->bpDegC_Or_K;		// (in K)
 	}
 
-	T = guessT;
+	if( startTKelvinOpt == UNIFAC_OPT_UNINITALIZED )
+		 T = guessT;
+	else T = startTKelvinOpt;
 
 	//
 	// Newton method
@@ -1727,14 +2026,12 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 		FLOAT stepDir, TStepped, pureUStepped, TplusCStepped, pureFugacityStepped;
 
 		// go in the direction we expect (not a big source of error anyway)
-		stepDir = copysignf( 0.25f, UNIFAC.prevBPDeviation );
-		if( fabsf( stepDir ) <= FLT_EPSILON )
-			stepDir = 0.25f;
+		stepDir = -0.25f; // copysignf( 0.25f, vars.UNIFAC.prevBPDeviation );
 
-		for( n=0; n<6; ++n ) {
+		for( n=0; n<NumVLENewtonIterations; ++n ) {
 
 			// fugacity = sum( a_i * x_i * Vapour P expression )
-			// derivative is evaluated numerically by stepping in the direction we expect the solution to move
+			// derivative dP/dT is evaluated numerically by stepping in the direction we expect the solution to move
 
 			mixU = -P;
 			mixdu_dt = 0.f;
@@ -1742,13 +2039,13 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 			TStepped = T + stepDir;
 
 			// fill out normal and alternative (stepped) temperature parameters
-			UNIFAC_TemperatureDependent( T, FALSE );
-			UNIFAC_TemperatureDependent( TStepped, TRUE );
+			UNIFAC_TemperatureDependent( L, T, FALSE );
+			UNIFAC_TemperatureDependent( L, TStepped, TRUE );
 
 			for( it=0; it<simcount; ++it ) {
-				sim = ListPtr( SimulatedComponent, &Simulated, it );
+				sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
 				i	= sim->data;
-				x_i = sim->x_i;
+				x_i = L->phase_x_i[ it ];
 				if( x_i <= 0.f )
 					continue;
 
@@ -1785,8 +2082,8 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 				pureFugacity		= x_i * expf( pureU );
 				pureFugacityStepped = x_i * expf( pureUStepped );
 
-				pureFugacity		= pureFugacity * LiquidPhaseActivityCoeff( it, sim, T, FALSE );
-				pureFugacityStepped = pureFugacityStepped * LiquidPhaseActivityCoeff( it, sim, TStepped, TRUE );
+				pureFugacity		= pureFugacity * LiquidPhaseActivityCoeff( L, it, sim, T, FALSE );
+				pureFugacityStepped = pureFugacityStepped * LiquidPhaseActivityCoeff( L, it, sim, TStepped, TRUE );
 
 				// numerical derivative
 				puredu_dt		= ( pureFugacityStepped - pureFugacity ) / stepDir;
@@ -1796,15 +2093,17 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 				mixdu_dt	= mixdu_dt + puredu_dt;
 			}
 
+			// parallel with x axis, have to stop here and do bisection instead
+			if( fabsf( mixdu_dt ) <= FLT_EPSILON )
+				break;
+
 			deltaT	= -mixU/mixdu_dt;
 			T		= T + deltaT;
 
 			// converged
 			// (technically composition is outdated)
-			if( fabsf( deltaT ) < 0.25f ) {
-				UNIFAC.prevBPDeviation = T - guessT;
+			if( fabsf( deltaT ) <= BPMoveTolerance )
 				return T;
-			}
 		}
 	}
 	// down here, it means no convergance
@@ -1819,23 +2118,23 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 	a = guessT - 50.f;
 	b = guessT + 50.f;
 
-#ifdef UseBisectionAccel
+#if UseBisectionAccel
 	FLOAT fAccelCounter = 0.f;
 #endif
 
 	// 100 / 2^7 ~= width of 0.8 degC
 
-	for( n=0; n<10; ++n ) {
+	for( n=0; n<NumVLEBisections; ++n ) {
 
 		T		= a + (b-a)*frac;
 		mixU	= -P;
 
-		UNIFAC_TemperatureDependent( T, FALSE );
+		UNIFAC_TemperatureDependent( L, T, FALSE );
 
 		for( it=0; it<simcount; ++it ) {
-			sim = ListPtr( SimulatedComponent, &Simulated, it );
+			sim = ListPtr( SimulatedComponent, &vars.Simulated, it );
 			i	= sim->data;
-			x_i = sim->x_i;
+			x_i = L->phase_x_i[ it ];
 			if( x_i <= 0.f )
 				continue;
 
@@ -1854,7 +2153,7 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 			if( G != 0.f )
 				pureU		= pureU + G*powf( T, H );
 
-			pureFugacity	= LiquidPhaseActivityCoeff( it, sim, T, FALSE ) * x_i * expf( pureU );
+			pureFugacity	= LiquidPhaseActivityCoeff( L, it, sim, T, FALSE ) * x_i * expf( pureU );
 			sim->y_i		= pureFugacity / P;
 			mixU			= mixU + pureFugacity;
 		}
@@ -1864,52 +2163,49 @@ static FLOAT UNIFACSolutionBP( FLOAT P, FLOAT lnP ) {
 		// so, increase or decrease frac (accel counter)
 		if( mixU < 0.f ) {
 			a = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter > 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				--fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.9f ) {
-					frac = FRemapClamped( fAccelCounter, -2.f, -5.f, 0.6f, 0.9f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.9f );
-				}
-			}
-		#endif 
+			EMIT_BISECTION_ACCEL_NEG 
 		}
 		else {
 			b = T;
-
-		#ifdef UseBisectionAccel
-			// changed direction, reset
-			if( fAccelCounter < 0 ) {
-				fAccelCounter = 0;
-				frac = 0.5f;
-			}
-			else {
-				++fAccelCounter;
-				if( fabsf( fAccelCounter ) > 1.f && frac != 0.1f ) {
-					frac = FRemapExtrapolate( fAccelCounter, 2.f, 5.f, 0.4f, 0.1f );
-				}
-				else {
-					Assert( frac == 0.5f || frac == 0.1f );
-				}
-			}
-		#endif
+			EMIT_BISECTION_ACCEL_POS
 		}
 	}
 
 	// just use a simple average here always
 	// (technically composition is outdated)
 	T = (a+b)*0.5f;
-	UNIFAC.prevBPDeviation = T - guessT;
 
 	return T;
+}
+
+static VOID NormalizePhaseComposition( UNIFACLiquidPhase* L, FLOAT* outSum ) {
+
+	UINT i,count;
+	FLOAT liqSum;
+
+	count  = ListSize( &vars.Simulated );
+
+	// have to calculate sum ourself
+	if( !outSum || ( *outSum == UNIFAC_OPT_UNINITALIZED ) ) {
+		liqSum = 0.f;
+		
+		for( i=0; i<count; ++i ) {
+			liqSum = liqSum + L->phase_x_i[ i ];
+		}
+
+		if( outSum )
+			*outSum = liqSum;
+	}
+	else {
+		liqSum = *outSum;
+	}
+
+	if( liqSum <= FLT_EPSILON )
+		return;
+
+	for( i=0; i<count; ++i ) {
+		L->phase_x_i[ i ] = L->phase_x_i[ i ] / liqSum;
+	}
 }
 
 static VOID NormalizeVapourComposition( ) {
@@ -1918,11 +2214,11 @@ static VOID NormalizeVapourComposition( ) {
 	SimulatedComponent* simulated;
 	FLOAT vapSum;
 
-	count = ListSize( &Simulated );
+	count = ListSize( &vars.Simulated );
 	vapSum = 0.f;
 
 	for( i=0; i<count; ++i ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, i );
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 		vapSum = vapSum +simulated->y_i;
 	}
 
@@ -1932,7 +2228,7 @@ static VOID NormalizeVapourComposition( ) {
 	}
 
 	for( i=0; i<count; ++i ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, i );
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 		simulated->y_i = simulated->y_i / vapSum;
 	}
 }
@@ -1943,16 +2239,16 @@ static VOID AllocGraphEntries( LineID id, GraphLine* tmp, BOOL altYAxis ) {
 	tmp->renderSlot = GraphIDToRenderSlot( id );
 	tmp->altYAxis	= altYAxis;
 
-	GraphLines.size += 2;
+	vars.GraphLines.size += 2;
 
-	*ListPtr( GraphLine, &GraphLines, id ) = *tmp;
-	*ListPtr( GraphLine, &GraphLines, id + LINE_COMPLEMENT ) = *tmp;
+	*ListPtr( GraphLine, &vars.GraphLines, id ) = *tmp;
+	*ListPtr( GraphLine, &vars.GraphLines, id + LINE_COMPLEMENT ) = *tmp;
 }
 
 static GraphLine* GetGraphLine( LineID id ) {
 
-	GraphLine* gl0 = ListPtr( GraphLine, &GraphLines, id );
-	GraphLine* gl1 = ListPtr( GraphLine, &GraphLines, id + LINE_COMPLEMENT );
+	GraphLine* gl0 = ListPtr( GraphLine, &vars.GraphLines, id );
+	GraphLine* gl1 = ListPtr( GraphLine, &vars.GraphLines, id + LINE_COMPLEMENT );
 
 	GraphLine* gl = gl0->inUse ? gl1 : gl0;
 	Assert( !gl->inUse );
@@ -1964,7 +2260,7 @@ static GraphLine* GetGraphLine( LineID id ) {
 	gl->minYVal = FLT_MAX;
 
 	gl->inUse = TRUE;
-	gl->simCounter = LocalSimulation;
+	gl->simCounter = vars.LocalSimulation;
 
 	//
 	return gl;
@@ -1995,13 +2291,13 @@ static VOID OnAcquireGraphLock( GraphPaper* paper, BOOL* needsClear ) {
 
 	// looks weird - GraphPaper stores all the simulation results,
 	// so this is a sensible place to do this
-	paper->rnumMissing = UNIFAC.numMissing;
-	if( UNIFAC.numMissing > 0 ) {
-		UINT clampedMissing = UNIFAC.numMissing;
-		if( clampedMissing > ARRAYSIZE( UNIFAC.missing ) )
-			clampedMissing = ARRAYSIZE( UNIFAC.missing );
+	paper->rnumMissing = vars.UNIFAC.numMissing;
+	if( vars.UNIFAC.numMissing > 0 ) {
+		UINT clampedMissing = vars.UNIFAC.numMissing;
+		if( clampedMissing > ARRAYSIZE( vars.UNIFAC.missing ) )
+			clampedMissing = ARRAYSIZE( vars.UNIFAC.missing );
 
-		memcpy_s( paper->rmissing, sizeof( paper->rmissing ), UNIFAC.missing, sizeof( MissingInteraction ) * clampedMissing );
+		memcpy_s( paper->rmissing, sizeof( paper->rmissing ), vars.UNIFAC.missing, sizeof( MissingInteraction ) * clampedMissing );
 	}
 
 	if( !( *needsClear ) )
@@ -2021,7 +2317,7 @@ static VOID OnAcquireGraphLock( GraphPaper* paper, BOOL* needsClear ) {
 		if( !elem )
 			continue;
 
-		if( elem->simCounter != LocalSimulation ) {
+		if( elem->simCounter != vars.LocalSimulation ) {
 			elem->inUse = FALSE;
 			*pelem = NULL;
 		}
@@ -2030,8 +2326,9 @@ static VOID OnAcquireGraphLock( GraphPaper* paper, BOOL* needsClear ) {
 	*needsClear = FALSE;
 }
 
-static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearVLE ) {
+static VOID ComputeVLE( SimulatedComponent* coi, UINT coiIndex, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearVLE ) {
 	UNREFERENCED_PARAMETER( initialWeight );
+	UNREFERENCED_PARAMETER( coiIndex );
 
 	GraphLine* ideal_xt, *ideal_yt, *UNIFAC_xt, *UNIFAC_yt;
 
@@ -2040,9 +2337,9 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 	// do it up here so we'll clear the VLE plot if we don't have a valid VLE to plot (e.g. only 1 component)
 	//
 
-	if( ( LocalCompute & COMPUTE_IDEAL_VLE ) && !( SimulationComputed & COMPUTE_IDEAL_VLE ) ) {
-		ideal_xt = GetGraphLine( IDEAL_VLE_T_X );
-		ideal_yt = GetGraphLine( IDEAL_VLE_T_Y );
+	if( ( vars.LocalCompute & COMPUTE_IDEAL_VLE ) && !( vars.SimulationComputed & COMPUTE_IDEAL_VLE ) ) {
+		ideal_xt = GetGraphLine( IDEAL_VLE_T_Xa );
+		ideal_yt = GetGraphLine( IDEAL_VLE_T_Ya );
 	}
 	else {
 		ideal_xt = NULL;
@@ -2050,9 +2347,9 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 	}
 
 	// NOTE: if you acquire a graph line, you must flush it!!
-	if( ( LocalCompute & COMPUTE_UNIFAC_VLE ) && !( SimulationComputed & COMPUTE_UNIFAC_VLE ) ) {
-		UNIFAC_xt = GetGraphLine( UNIFAC_VLE_T_X );
-		UNIFAC_yt = GetGraphLine( UNIFAC_VLE_T_Y );
+	if( ( vars.LocalCompute & COMPUTE_UNIFAC_VLE ) && !( vars.SimulationComputed & COMPUTE_UNIFAC_VLE ) ) {
+		UNIFAC_xt = GetGraphLine( UNIFAC_VLE_T_Xa );
+		UNIFAC_yt = GetGraphLine( UNIFAC_VLE_T_Ya );
 	}
 	else {
 		UNIFAC_xt = NULL;
@@ -2061,16 +2358,31 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 
 	if( !ideal_xt && !UNIFAC_xt )
 		return;
+	
+	//
+	// LLE options
+	//
+	BOOL VLLE, dryOrganicPhase, pureWaterPhase;
+	BOOL hasOrganics, hasWater;
 
+	UNIFAC_CanUseVLLEOptions( &hasOrganics, &hasWater );
+
+	VLLE = vars.LocalVLLE;
+	dryOrganicPhase = hasOrganics && vars.LocalDryOrganics;
+	pureWaterPhase = hasWater && vars.LocalPureWater;
+
+	//
+	//
+	//
 	UINT i, simcount;
 	SimulatedComponent *simulated;
 
-	simcount = ListSize( &Simulated );
+	simcount = ListSize( &vars.Simulated );
 
 	FLOAT nonCOIMolSum = 0.f;
 
 	for( i=0; i<simcount; ++i ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, i );
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 		if( simulated == coi )
 			continue;
 
@@ -2085,10 +2397,10 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 		CONST FLOAT FineStepSize	= CoarseStepSize / 5.f;
 		CONST UINT MaximumRecord	= 8 + ( UINT ) ( roundf( CutoffLow/FineStepSize ) + roundf( CutoffHigh/FineStepSize ) + roundf( (CutoffHigh-CutoffLow)/CoarseStepSize ) );	
 
-		for( UINT isIdeal=0; isIdeal<2; ++isIdeal ) {
+		for( UINT thermoModel = 0; thermoModel < NUM_THERMO_MODELS; ++thermoModel ) {
 
 			GraphLine* x_t, *y_t;
-			if( isIdeal ) {
+			if( thermoModel == MODEL_IDEAL ) {
 				x_t = ideal_xt;
 				y_t = ideal_yt;
 			}
@@ -2105,43 +2417,56 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 
 			PointF dataPoint;
 			FLOAT coiXi = 0.f;
-
-			UNIFAC.prevBPDeviation = UNIFAC.initialVLEDeviation;
+			FLOAT prev0PlateBPKelvin = UNIFAC_OPT_UNINITALIZED;
 
 			while( coiXi < 1.f ) {
 
 				// setup compositions
-				coi->x_i = coiXi;
+				coi->bulk_x_i = coiXi;
 
 				for( i=0; i<simcount; ++i ) {
-					simulated = ListPtr( SimulatedComponent, &Simulated, i );
+					simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 					if( simulated == coi )
 						continue;
 
 					// hold other components in fixed proportion while COI is varied
-					simulated->x_i = ( simulated->mols / nonCOIMolSum ) * ( 1.f - coiXi );
+					simulated->bulk_x_i = ( simulated->mols / nonCOIMolSum ) * ( 1.f - coiXi );
 				}
 
 				dataPoint.X = FClamp( 100.f * coiXi, 0.f, 100.f );
 
-				for( UINT plate=0; plate < LocalPlates; ++plate ) {
-					if( isIdeal ) {
+				FLOAT bp = prev0PlateBPKelvin;
+
+				for( UINT plate=0; plate < vars.LocalPlates; ++plate ) {
+					if( thermoModel == MODEL_IDEAL ) {
 						dataPoint.Y = IdealSolutionBP( P, lnP ) - 273.15f;
 					}
-					else {
-						UNIFAC_CompositionDependent( );
-						dataPoint.Y = UNIFACSolutionBP( P, lnP ) - 273.15f;
-
-						if( coiXi <= FLT_EPSILON )
-							UNIFAC.initialVLEDeviation = UNIFAC.prevBPDeviation;
+					else if( VLLE ) {
+						bp = UNIFACVLLEBP( P, lnP, dryOrganicPhase, pureWaterPhase, bp );
+//						dataPoint.X = FClamp( 100.f * vars.L0.phase_x_i[ coiIndex ], 0.f, 100.f );
+						dataPoint.Y = bp - 273.15f;
 					}
+					else {
+						// copy into phase
+						for( i=0; i<simcount; ++i ) {
+							simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
+							vars.L0.phase_x_i[ i ] = simulated->bulk_x_i;
+						}
+
+						UNIFAC_CompositionDependent( &vars.L0 );
+						bp = UNIFACSinglePhaseBP( &vars.L0, P, lnP, bp );
+						dataPoint.Y = bp - 273.15f;
+					}
+
+					if( plate == 0 )
+						prev0PlateBPKelvin = bp;
 
 					NormalizeVapourComposition( );
 					
-					if( plate < (LocalPlates-1) ) {
+					if( plate < (vars.LocalPlates-1) ) {
 						for( i=0; i<simcount; ++i ) {
-							simulated = ListPtr( SimulatedComponent, &Simulated, i );
-							simulated->x_i = simulated->y_i;
+							simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
+							simulated->bulk_x_i = simulated->y_i;
 						}
 					}
 				}
@@ -2171,37 +2496,37 @@ static VOID ComputeVLE( SimulatedComponent* coi, FLOAT initialWeight, FLOAT init
 	}
 
 	// if we can write the results right now, do that
-	if( TryAcquireSRWLockExclusive( &VLE.lock ) ) {
+	if( TryAcquireSRWLockExclusive( &gUI.VLE.lock ) ) {
 		if( ideal_xt ) {
-			FlushGraphLine( &VLE, ideal_xt );
-			FlushGraphLine( &VLE, ideal_yt );
+			FlushGraphLine( &gUI.VLE, ideal_xt );
+			FlushGraphLine( &gUI.VLE, ideal_yt );
 		}
 		if( UNIFAC_xt ) {
-			FlushGraphLine( &VLE, UNIFAC_xt );
-			FlushGraphLine( &VLE, UNIFAC_yt );
+			FlushGraphLine( &gUI.VLE, UNIFAC_xt );
+			FlushGraphLine( &gUI.VLE, UNIFAC_yt );
 		}
 
 		// this should not catch anything
-		OnAcquireGraphLock( &VLE, needsClearVLE );
+		OnAcquireGraphLock( &gUI.VLE, needsClearVLE );
 
-		ReleaseSRWLockExclusive( &VLE.lock );
+		ReleaseSRWLockExclusive( &gUI.VLE.lock );
 	}
 	// else, we'll do some more computations and flush later
 	else {
 		if( ideal_xt ) {
-			ListPushBack( &VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &ideal_xt );
-			ListPushBack( &VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &ideal_yt );
+			ListPushBack( &vars.VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &ideal_xt );
+			ListPushBack( &vars.VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &ideal_yt );
 		}
 		if( UNIFAC_xt ) {
-			ListPushBack( &VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &UNIFAC_xt );
-			ListPushBack( &VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &UNIFAC_yt );
+			ListPushBack( &vars.VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &UNIFAC_xt );
+			ListPushBack( &vars.VLELinesPending, LINE_VLE_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &UNIFAC_yt );
 		}
 	}
 
 	// restore x_i
 	for( i=0; i<simcount; ++i ) {
-		simulated = ListPtr( SimulatedComponent, &Simulated, i );
-		simulated->x_i = simulated->mols / initialMols;
+		simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
+		simulated->bulk_x_i = simulated->mols / initialMols;
 	}
 }
 
@@ -2249,7 +2574,8 @@ static VOID RecordData( DataRecorder* dr, FLOAT bpInK, FLOAT mixtureWeight, FLOA
 	}
 }
 
-static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearDistillation ) {		// initial mols is always 1.0
+static VOID RunSimulation( SimulatedComponent* coi, UINT coiIndex, FLOAT initialWeight, FLOAT initialMols, FLOAT P, FLOAT lnP, BOOL* needsClearDistillation ) {		// initial mols is always 1.0
+	UNREFERENCED_PARAMETER( coiIndex );
 
 	UINT i, simcount;
 	IndexedComponent* indexed;
@@ -2257,13 +2583,13 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 	DataRecorder dr;
 
 	BOOL computeIdeal, computeUNIFAC;
-	computeIdeal = ( LocalCompute & COMPUTE_IDEAL_SIMULATION ) && !( SimulationComputed & COMPUTE_IDEAL_SIMULATION );
-	computeUNIFAC = ( LocalCompute & COMPUTE_UNIFAC_SIMULATION ) && !( SimulationComputed & COMPUTE_UNIFAC_SIMULATION );
+	computeIdeal = ( vars.LocalCompute & COMPUTE_IDEAL_SIMULATION ) && !( vars.SimulationComputed & COMPUTE_IDEAL_SIMULATION );
+	computeUNIFAC = ( vars.LocalCompute & COMPUTE_UNIFAC_SIMULATION ) && !( vars.SimulationComputed & COMPUTE_UNIFAC_SIMULATION );
 
 	if( !computeIdeal && !computeUNIFAC )
 		return;
 
-	simcount = ListSize( &Simulated );
+	simcount = ListSize( &vars.Simulated );
 
 	dr.coi				= coi;
 	dr.initialWeight	= initialWeight;
@@ -2273,6 +2599,16 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 		 dr.initialCOIWeight = coi->mols * coi->data->MW;
 	else dr.initialCOIWeight = 0.f;
 
+	// LLE options
+	BOOL VLLE, dryOrganicPhase, pureWaterPhase;
+	BOOL hasOrganics, hasWater;
+
+	UNIFAC_CanUseVLLEOptions( &hasOrganics, &hasWater );
+
+	VLLE = vars.LocalVLLE;
+	dryOrganicPhase = hasOrganics && vars.LocalDryOrganics;
+	pureWaterPhase = hasWater && vars.LocalPureWater;
+
 	CONST FLOAT CoarseStepSize		= initialMols / 200.f;		// mols
 	CONST FLOAT CoarseMolsRecord	= initialMols / 20.f;
 	CONST FLOAT CoarseFineCutoff	= initialMols * 0.2f;		// solution becomes unstable near the end
@@ -2280,8 +2616,8 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 	CONST FLOAT FineMolsRecord		= FineStepSize;
 	CONST UINT MaximumRecord		= 8 + ( UINT ) ( roundf( ( initialMols-CoarseFineCutoff ) / CoarseMolsRecord ) + roundf( ( CoarseFineCutoff ) / FineMolsRecord ) );	
 
-	for( UINT isIdeal=0; isIdeal<2; ++isIdeal ) {
-		if( isIdeal ) {
+	for( UINT thermoModel = 0; thermoModel < NUM_THERMO_MODELS; ++thermoModel ) {
+		if( thermoModel == MODEL_IDEAL ) {
 			if( !computeIdeal )
 				continue;
 
@@ -2313,26 +2649,41 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 		FLOAT PrevMixMols	= initialMols;	// 1.0
 		UINT numStepsRan	= 0;
 
+		FLOAT prev0PlateBPKelvin = UNIFAC_OPT_UNINITALIZED;
+
 		while( TRUE ) {
 
-			// this also drops in vapour composition
-			FLOAT bp;
+			// start at previous first plate boiling point
+			FLOAT bp = prev0PlateBPKelvin;
 			
-			for( UINT plate=0; plate < LocalPlates; ++plate ) {
-				if( isIdeal ) {
+			// this also drops in vapour composition
+			for( UINT plate=0; plate < vars.LocalPlates; ++plate ) {
+				if( thermoModel == MODEL_IDEAL ) {
 					bp = IdealSolutionBP( P, lnP );
 				}
-				else {
-					UNIFAC_CompositionDependent( );
-					bp = UNIFACSolutionBP( P, lnP );
+				else if( VLLE ) {
+					bp = UNIFACVLLEBP( P, lnP, dryOrganicPhase, pureWaterPhase, bp );
 				}
+				else {
+					// copy into phase
+					for( i=0; i<simcount; ++i ) {
+						simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
+						vars.L0.phase_x_i[ i ] = simulated->bulk_x_i;
+					}
+
+					UNIFAC_CompositionDependent( &vars.L0 );
+					bp = UNIFACSinglePhaseBP( &vars.L0, P, lnP, bp );
+				}
+
+				if( plate == 0 )
+					prev0PlateBPKelvin = bp;	// save for next time step
 
 				NormalizeVapourComposition( );
 
-				if( plate < (LocalPlates-1) ) {
+				if( plate < (vars.LocalPlates-1) ) {
 					for( i=0; i<simcount; ++i ) {
-						simulated = ListPtr( SimulatedComponent, &Simulated, i );
-						simulated->x_i = simulated->y_i;
+						simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
+						simulated->bulk_x_i = simulated->y_i;
 					}
 				}
 			}
@@ -2356,7 +2707,7 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 			// 
 			// we need to clamp step size to respect material balance (imagine using a big step size for example)
 			for( i=0; i<simcount; ++i ) {
-				simulated	= ListPtr( SimulatedComponent, &Simulated, i );
+				simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
 				indexed		= simulated->data;
 				mols		= simulated->mols;
 				y_i			= simulated->y_i;
@@ -2383,7 +2734,7 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 
 			// now deplete components
 			for( i=0; i<simcount; ++i ) {
-				simulated	= ListPtr( SimulatedComponent, &Simulated, i );
+				simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
 				indexed		= simulated->data;
 				mols		= simulated->mols;
 				y_i			= simulated->y_i;
@@ -2402,11 +2753,19 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 
 			// compute next composition
 			for( i=0; i<simcount; ++i ) {
-				simulated	= ListPtr( SimulatedComponent, &Simulated, i );
-				simulated->x_i = simulated->mols / mixMols;
+				simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
+				simulated->bulk_x_i = simulated->mols / mixMols;
 			}
 
 			dr.MolsSinceRecord += StepSize;
+
+			// must update this for VLLE with depleted components
+			if( dryOrganicPhase || pureWaterPhase ) {
+				UNIFAC_CanUseVLLEOptions( &hasOrganics, &hasWater );
+
+				dryOrganicPhase = hasOrganics && vars.LocalDryOrganics;
+				pureWaterPhase = hasWater && vars.LocalPureWater;
+			}
 
 			++numStepsRan;
 			PrevMixWeight = mixWeight;
@@ -2416,44 +2775,44 @@ static VOID RunSimulation( SimulatedComponent* coi, FLOAT initialWeight, FLOAT i
 		Assert( numStepsRan>0 );	// ??
 
 		// are we gonna do another iteration? if so, restore
-		if( isIdeal < (2-1) ) {
+		if( thermoModel < (NUM_THERMO_MODELS-1) ) {
 
 			for( i=0; i<simcount; ++i ) {
-				simulated	= ListPtr( SimulatedComponent, &Simulated, i );
+				simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
 				simulated->mols = simulated->backupMols;
-				simulated->x_i  = simulated->mols / initialMols;
+				simulated->bulk_x_i  = simulated->mols / initialMols;
 			}
 		}
 
-		ListPushBack( &DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.t );
-		ListPushBack( &DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.xwt );
-		ListPushBack( &DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.ywt );
-		ListPushBack( &DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.recovery );
-		ListPushBack( &DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.dstlwt );
+		ListPushBack( &vars.DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.t );
+		ListPushBack( &vars.DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.xwt );
+		ListPushBack( &vars.DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.ywt );
+		ListPushBack( &vars.DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.recovery );
+		ListPushBack( &vars.DistillationLinesPending, LINE_DISTILLATION_COUNT*NUM_THERMO_MODELS, LIST_PRIORITY_BACK, &dr.dstlwt );
 	}
 
 	// if we can write the results right now, do that
-	if( TryAcquireSRWLockExclusive( &Distillation.lock ) ) {
-		UINT count = ListSize( &DistillationLinesPending );
+	if( TryAcquireSRWLockExclusive( &gUI.Distillation.lock ) ) {
+		UINT count = ListSize( &vars.DistillationLinesPending );
 		for( i=0; i<count; ++i ) {
-			FlushGraphLine( &Distillation, *ListPtr( GraphLine*, &DistillationLinesPending, i ) );
+			FlushGraphLine( &gUI.Distillation, *ListPtr( GraphLine*, &vars.DistillationLinesPending, i ) );
 		}
 
 		// this should not catch anything
-		OnAcquireGraphLock( &Distillation, needsClearDistillation );
+		OnAcquireGraphLock( &gUI.Distillation, needsClearDistillation );
 
-		ReleaseSRWLockExclusive( &Distillation.lock );
-		ListClearMaintainAlloc( &DistillationLinesPending, LIST_PRIORITY_BACK );
+		ReleaseSRWLockExclusive( &gUI.Distillation.lock );
+		ListClearMaintainAlloc( &vars.DistillationLinesPending, LIST_PRIORITY_BACK );
 	}
 	// else, just leave DistillationLinesPending hanging
 }
 
 static VOID AddToSimulatedList( IndexedComponent* indexed, FLOAT weight ) {
 
-#ifdef UNIFAC_TEST
-	if( !wcscmp( indexed->name, L"C7 (heptane)" ) ) 
+#if UNIFAC_TEST
+	if( !wcscmp( indexed->name.str, L"C7 (heptane)" ) ) 
 		;
-	else if( !wcscmp( indexed->name, L"Diethylamine" ) )
+	else if( !wcscmp( indexed->name.str, L"Diethylamine" ) )
 		;
 	else return;
 #endif
@@ -2466,14 +2825,14 @@ static VOID AddToSimulatedList( IndexedComponent* indexed, FLOAT weight ) {
 	// tmp.x_i, y_i, backupMols
 	tmp.simulated_parts = NULL;		// will assign and build later
 
-	ListPushBack( &Simulated, 8, LIST_PRIORITY_BACK, &tmp );
+	ListPushBack( &vars.Simulated, 8, LIST_PRIORITY_BACK, &tmp );
 }
 
 static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 	UNREFERENCED_PARAMETER( lpParam );
 
 	while( TRUE ) {
-		WaitForSingleObject( hSimulationEvent, INFINITE );
+		WaitForSingleObject( gSim.hSimulationEvent, INFINITE );
 
 		IndexedComponent* indexed;
 		SimulatedComponent* simulated;
@@ -2484,50 +2843,54 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 		needsClearDistillation = FALSE;
 		needsClearVLE = FALSE;
 
-		AcquireSRWLockShared( &ReqSimulationLock );
+		AcquireSRWLockShared( &gSim.ReqSimulationLock );
 		{
-			if( ReqSimulation == SIMULATION_PENDING_SHUTDOWN ) {
-				ReleaseSRWLockShared( &ReqSimulationLock );
+			if( gSim.ReqSimulation == SIMULATION_PENDING_SHUTDOWN ) {
+				ReleaseSRWLockShared( &gSim.ReqSimulationLock );
 				break;
 			}
 
-			needsCompute = ( ReqSimulation != LocalSimulation ) || ( ( ReqCompute & SimulationComputed ) != ReqCompute );
+			needsCompute = ( gSim.ReqSimulation != vars.LocalSimulation ) || ( ( gSim.ReqCompute & vars.SimulationComputed ) != gSim.ReqCompute );
 
 			if( needsCompute ) {
-				if( ReqSimulation != LocalSimulation ) {
-					SimulationComputed = COMPUTE_NONE;
+				if( gSim.ReqSimulation != vars.LocalSimulation ) {
+					vars.SimulationComputed = COMPUTE_NONE;
 					needsClearDistillation = TRUE;
 					needsClearVLE = TRUE;
 				}
 				// otherwise, we can hold onto our previous computations since the simulation did not change
 				// the user just asked to see more stuff
 
-				LocalSimulation	= ReqSimulation;
-				LocalPressure	= ReqSimP;
-				LocalCOI		= ReqCOI;
-				LocalPlates		= ReqPlates;
-				LocalCompute	= ( RequestedComputation ) ( ReqCompute | SimulationComputed );		// (the or doesn't really matter here)
+				vars.LocalSimulation	= gSim.ReqSimulation;
+				vars.LocalPressure		= gSim.ReqSimP;
+				vars.LocalCOI			= gSim.ReqCOI;
+				vars.LocalPlates		= gSim.ReqPlates;
+				vars.LocalCompute		= ( RequestedComputation ) ( gSim.ReqCompute | vars.SimulationComputed );		// (the or doesn't really matter here)
+				vars.LocalVLLE			= gSim.ReqVLLE;
+				vars.LocalDryOrganics	= gSim.ReqDryOrganics;
+				vars.LocalPureWater		= gSim.ReqPureWater;
 
+				
 				// would be better to have some of this outside of lock, but not a big deal
 
-				ListClearMaintainAlloc( &Simulated, LIST_PRIORITY_BACK );
+				ListClearMaintainAlloc( &vars.Simulated, LIST_PRIORITY_BACK );
 				
-				count = ListSize( &Indexed );
+				count = ListSize( &gSim.Indexed );
 				sumWeight = 0;
 
 				for( i=0; i<count; ++i ) {
-					if( i == BalanceComponent )
+					if( i == gSim.ReqBalanceComponent )
 						continue;
 
-					indexed = ListPtr( IndexedComponent, &Indexed, i );
+					indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
 					if( indexed->input_weight > 0 ) {
 						sumWeight = sumWeight + indexed->input_weight;
 						AddToSimulatedList( indexed, indexed->input_weight );
 					}
 				}
 				
-				if( BalanceComponent >= 0 && BalanceComponent < count && sumWeight < 100 ) {
-					indexed = ListPtr( IndexedComponent, &Indexed, BalanceComponent );
+				if( gSim.ReqBalanceComponent >= 0 && gSim.ReqBalanceComponent < count && sumWeight < 100 ) {
+					indexed = ListPtr( IndexedComponent, &gSim.Indexed, gSim.ReqBalanceComponent );
 					AddToSimulatedList( indexed, 100.f - sumWeight );
 					sumWeight = 100;
 				}
@@ -2536,9 +2899,9 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 				needsCompute	  = sumWeight > 0;
 			}
 		}
-		ReleaseSRWLockShared( &ReqSimulationLock );
+		ReleaseSRWLockShared( &gSim.ReqSimulationLock );
 
-		count = ListSize( &Simulated );
+		count = ListSize( &vars.Simulated );
 
 		if( !needsCompute && !needsClearDistillation && !needsClearVLE ) 
 			continue;
@@ -2549,7 +2912,7 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 			// now convert the weights to mol fracs
 
 			for( i=0; i<count; ++i ) {
-				simulated = ListPtr( SimulatedComponent, &Simulated, i );
+				simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 				indexed   = simulated->data;
 
 				// no need to normalise to weight directly since we do that below
@@ -2559,30 +2922,32 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 				fSumMoles = fSumMoles + mols;
 			}
 
-			for( i=0; i<SubGroup_MaxIndexable+1; ++i ) {
-				UNIFAC.MixLinearParts[ i ].v_k = 0;
+			for( i=0; i<vars.SubGroup_MaxIndexable+1; ++i ) {
+				vars.UNIFAC.MixLinearParts[ i ].v_k = 0;
 			}
 
-			CONST IndexedComponent* indexeddata0	= ListPtr( IndexedComponent, &Indexed, 0 );
-			CONST SubgroupData* subdata0			= ListPtr( SubgroupData, &SubgroupsInternal, 0 );
+			CONST IndexedComponent* indexeddata0	= ListPtr( IndexedComponent, &gSim.Indexed, 0 );
+			CONST SubgroupData* subdata0			= ListPtr( SubgroupData, &vars.SubgroupsInternal, 0 );
 
 			SimulatedComponent* coi;
 			FLOAT initMixtureWeight, initMixtureMols;
 			FLOAT P, lnP;
+			UINT coiIndex;
 
 			initMixtureWeight = 0.f;
 			initMixtureMols = 0.f;
 			coi = NULL;
-			P	= LocalPressure;
+			P	= vars.LocalPressure;
 			lnP = ln( P );		// always compute, needed for RunSimulation
+			coiIndex = UINT_MAX;
 
 			for( i=0; i<count; ++i ) {
-				simulated = ListPtr( SimulatedComponent, &Simulated, i );
+				simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 				indexed = simulated->data;
 
 				FLOAT imols = simulated->mols / fSumMoles;
 
-				simulated->x_i	= imols;
+				simulated->bulk_x_i	= imols;
 				simulated->mols = imols;				// we simulate distillation of 1 mol
 				simulated->backupMols = imols;
 
@@ -2600,103 +2965,115 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 				// record which subgroups are being used (don't bother checking if UNIFAC is being used)
 				for( j=0; j<jcount; ++j ) {
 					file = ListPtr( FilePart, file_parts, j );
-					UNIFAC.MixLinearParts[ file->data - subdata0 ].v_k += file->v_k;
+					vars.UNIFAC.MixLinearParts[ file->data - subdata0 ].v_k += file->v_k;
 				}
 
 				// update pure BP cache, since it's needed for initial guesses
 				UNIFAC_CacheComponentBP( indexed, indexed->simt_bp, P, &lnP, InDegK );
 
 				UINT coiMapIndex = indexed - indexeddata0;
-				if( coiMapIndex == LocalCOI ) {
+				if( coiMapIndex == vars.LocalCOI ) {
 					Assert( !coi );
 					coi = simulated;
 				}
 
-			#ifdef UNIFAC_TEST
+				// kind of confusing - UI uses the index in the static data list because the simulated list hasn't been built yet
+				coiIndex = i;
+
+			#if UNIFAC_TEST
 				// enforce correct mol fracs for liq phase activity verification
-				if( !wcscmp( indexed->name, L"C7 (heptane)" ) ) 
-					simulated->x_i = simulated->mols = simulated->backupMols = 0.6f;
-				else if( !wcscmp( indexed->name, L"Diethylamine" ) )
-					simulated->x_i = simulated->mols = simulated->backupMols = 0.4f;
-				else simulated->x_i = simulated->mols = simulated->backupMols = 0.f;
+				if( !wcscmp( indexed->name.str, L"C7 (heptane)" ) ) 
+					simulated->bulk_x_i = simulated->mols = simulated->backupMols = 0.6f;
+				else if( !wcscmp( indexed->name.str, L"Diethylamine" ) )
+					simulated->bulk_x_i = simulated->mols = simulated->backupMols = 0.4f;
+				else simulated->bulk_x_i = simulated->mols = simulated->backupMols = 0.f;
 			#endif
 			}
 
 			// some UNIFAC code will run, must setup memory
-			if( ( LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) &&	
-				( ( SimulationComputed & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) != ( LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) ) ) 
+			if( ( vars.LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) &&	
+				( ( vars.SimulationComputed & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) != ( vars.LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) ) ) 
 			{
 				UNIFAC_PartitionMemory( );
 			}
-		#ifdef _DEBUG
+		#if _DEBUG
 			else {
-				UNIFAC.bik_0 = NULL;		// make sure we crash
+				vars.L0.bik_0 = NULL;		// make sure we crash
 			}
 		#endif
 
 			// test against reference material
-		#ifdef UNIFAC_TEST
-			if( ( LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) &&	
-				( ( SimulationComputed & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) != ( LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) ) ) 
+		#if UNIFAC_TEST
+			if( ( vars.LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) &&	
+				( ( vars.SimulationComputed & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) != ( vars.LocalCompute & ( COMPUTE_UNIFAC_SIMULATION | COMPUTE_UNIFAC_VLE ) ) ) ) 
 			{
-				UNIFAC_CompositionDependent( );
-				UNIFAC_TemperatureDependent( 308.15f, FALSE );
+				// copy into phase
+				for( i=0; i<count; ++i ) {
+					simulated	= ListPtr( SimulatedComponent, &vars.Simulated, i );
+					vars.L0.phase_x_i[ i ] = simulated->bulk_x_i;
+				}
+
+				UNIFAC_CompositionDependent( &vars.L0 );
+				UNIFAC_TemperatureDependent( &vars.L0, 308.15f, FALSE );
 
 				Assert( count==2 );
 				for( i=0; i<count; ++i ) {
-					simulated = ListPtr( SimulatedComponent, &Simulated, i );
+					simulated = ListPtr( SimulatedComponent, &vars.Simulated, i );
 					indexed	  = simulated->data;
 
-					FLOAT activity	= LiquidPhaseActivityCoeff( i, simulated, 308.15f, FALSE );
-					if( !wcscmp( indexed->name, L"C7 (heptane)" ) ) {
+					FLOAT activity	= LiquidPhaseActivityCoeff( &vars.L0, i, simulated, 308.15f, FALSE );
+					if( !wcscmp( indexed->name.str, L"C7 (heptane)" ) ) {
 						Assert( fabsf( activity - 1.047f ) < 0.001f );
 					}
-					else if( !wcscmp( indexed->name, L"Diethylamine" ) ) {
+					else if( !wcscmp( indexed->name.str, L"Diethylamine" ) ) {
 						Assert( fabsf( activity - 1.133f ) < 0.001f );
+					}
+					else {
+						Assert( FALSE );
 					}
 				}
 			}
 		#endif
 
-			if( needsClearDistillation && !ListSize( &Distillation.lines ) )
+			if( needsClearDistillation && !ListSize( &gUI.Distillation.lines ) )
 				needsClearDistillation = FALSE;
-			if( needsClearVLE && !ListSize( &VLE.lines ) )
+			if( needsClearVLE && !ListSize( &gUI.VLE.lines ) )
 				needsClearVLE = FALSE;
 
-			ComputeVLE( coi, initMixtureWeight, initMixtureMols, P, lnP, &needsClearVLE );
-			RunSimulation( coi, initMixtureWeight, initMixtureMols, P, lnP, &needsClearDistillation );
+			ComputeVLE( coi, coiIndex, initMixtureWeight, initMixtureMols, P, lnP, &needsClearVLE );
+			RunSimulation( coi, coiIndex, initMixtureWeight, initMixtureMols, P, lnP, &needsClearDistillation );
 
-			SimulationComputed = ( RequestedComputation ) ( LocalCompute | SimulationComputed );
+			vars.SimulationComputed = ( RequestedComputation ) ( vars.LocalCompute | vars.SimulationComputed );
 		}
 
 		//
 		// flush out any computations
 		//
 
-		count = ListSize( &VLELinesPending );
+		count = ListSize( &vars.VLELinesPending );
 		if( (count > 0) || needsClearVLE ) {
-			AcquireSRWLockExclusive( &VLE.lock );
+			AcquireSRWLockExclusive( &gUI.VLE.lock );
 
 			for( i=0; i<count; ++i ) {
-				FlushGraphLine( &VLE, *ListPtr( GraphLine*, &VLELinesPending, i ) );
+				FlushGraphLine( &gUI.VLE, *ListPtr( GraphLine*, &vars.VLELinesPending, i ) );
 			}
-			OnAcquireGraphLock( &VLE, &needsClearVLE );
+			OnAcquireGraphLock( &gUI.VLE, &needsClearVLE );
 
-			ReleaseSRWLockExclusive( &VLE.lock );
-			ListClearMaintainAlloc( &VLELinesPending, LIST_PRIORITY_BACK );
+			ReleaseSRWLockExclusive( &gUI.VLE.lock );
+			ListClearMaintainAlloc( &vars.VLELinesPending, LIST_PRIORITY_BACK );
 		}
 
-		count = ListSize( &DistillationLinesPending );
+		count = ListSize( &vars.DistillationLinesPending );
 		if( (count > 0) || needsClearDistillation ) {
-			AcquireSRWLockExclusive( &Distillation.lock );
+			AcquireSRWLockExclusive( &gUI.Distillation.lock );
 
 			for( i=0; i<count; ++i ) {
-				FlushGraphLine( &Distillation, *ListPtr( GraphLine*, &DistillationLinesPending, i ) );
+				FlushGraphLine( &gUI.Distillation, *ListPtr( GraphLine*, &vars.DistillationLinesPending, i ) );
 			}
-			OnAcquireGraphLock( &Distillation, &needsClearDistillation );
+			OnAcquireGraphLock( &gUI.Distillation, &needsClearDistillation );
 
-			ReleaseSRWLockExclusive( &Distillation.lock );
-			ListClearMaintainAlloc( &DistillationLinesPending, LIST_PRIORITY_BACK );
+			ReleaseSRWLockExclusive( &gUI.Distillation.lock );
+			ListClearMaintainAlloc( &vars.DistillationLinesPending, LIST_PRIORITY_BACK );
 		}
 
 		UI_QueuePaint( );
@@ -2707,53 +3084,53 @@ static DWORD WINAPI SimulationThread( LPVOID lpParam ) {
 
 /// globals
 VOID UNIFAC_Entry( ) {
-	ListConstruct( &Indexed, sizeof( IndexedComponent ) );
-	ListConstruct( &Simulated, sizeof( SimulatedComponent ) );
-	ListConstruct( &SubgroupsInternal, sizeof( SubgroupData ) );
-	ListConstruct( &GraphLines, sizeof( GraphLine ) );
-	ListConstruct( &DistillationLinesPending, sizeof( GraphLine* ) );
-	ListConstruct( &VLELinesPending, sizeof( GraphLine* ) );
-	HashMapConstruct( &SubgroupsLookup );
-	Maingroups = NULL;
-	BPMemory = NULL;
+	ListConstruct( &gSim.Indexed, sizeof( IndexedComponent ) );
+	ListConstruct( &vars.Simulated, sizeof( SimulatedComponent ) );
+	ListConstruct( &vars.SubgroupsInternal, sizeof( SubgroupData ) );
+	ListConstruct( &vars.SubgroupsName, sizeof( RenderName ) );
+	ListConstruct( &vars.GraphLines, sizeof( GraphLine ) );
+	ListConstruct( &vars.DistillationLinesPending, sizeof( GraphLine* ) );
+	ListConstruct( &vars.VLELinesPending, sizeof( GraphLine* ) );
+	HashMapConstruct( &vars.SubgroupsLookup );
+	vars.Maingroups = NULL;
+	vars.BPMemory = NULL;
 
-	ListConstruct( &UNIFAC.MixCompressedParts, sizeof( ComponentPart ) );
-	ListConstruct( &UNIFAC.bytes, sizeof( BYTE ) );
-	UNIFAC.LinearToCompressed = NULL;
-	UNIFAC.MixLinearParts = NULL;
-	UNIFAC.initialVLEDeviation = UNIFAC.initialSimulationDeviation = UNIFAC.prevBPDeviation = 0.1f;
-	UNIFAC.numMissing = 0;
+	ListConstruct( &vars.UNIFAC.MixCompressedParts, sizeof( ComponentPart ) );
+	ListConstruct( &vars.UNIFAC.bytes, sizeof( BYTE ) );
+	vars.UNIFAC.LinearToCompressed = NULL;
+	vars.UNIFAC.MixLinearParts = NULL;
+	vars.UNIFAC.numMissing = 0;
 
-	ReqSimulation		= 0;
-	ReqSimP				= 100.f;
-	ReqCOI				= -1;
-	ReqPlates			= 1;
-	ReqCompute			= COMPUTE_NONE;
-	BalanceComponent	= -1;
-	ErrorBuffer[ 0 ]	= TEXT( '\0' );
+	gSim.ReqSimulation		= 0;
+	gSim.ReqSimP				= 100.f;
+	gSim.ReqCOI				= -1;
+	gSim.ReqPlates			= 1;
+	gSim.ReqCompute			= COMPUTE_NONE;
+	gSim.ReqBalanceComponent	= -1;
+	vars.ErrorBuffer[ 0 ]	= TEXT( '\0' );
 
-	hSimulationEvent	= NULL;
-	hSimulationThread	= NULL;
+	gSim.hSimulationEvent	= NULL;
+	gSim.hSimulationThread	= NULL;
 
-	LocalSimulation	= ReqSimulation;
-	LocalPressure		= ReqSimP;
-	LocalCOI			= ReqCOI;
-	LocalPlates			= ReqPlates;
-	LocalCompute		= ReqCompute;
+	vars.LocalSimulation	= gSim.ReqSimulation;
+	vars.LocalPressure		= gSim.ReqSimP;
+	vars.LocalCOI			= gSim.ReqCOI;
+	vars.LocalPlates			= gSim.ReqPlates;
+	vars.LocalCompute		= gSim.ReqCompute;
 
-	MainGroup_MaxIndexable = 0;
-	SubGroup_MaxIndexable = 0;
-	SimulationComputed = COMPUTE_NONE;
+	vars.MainGroup_MaxIndexable = 0;
+	vars.SubGroup_MaxIndexable = 0;
+	vars.SimulationComputed = COMPUTE_NONE;
 
 	// ReqSimulationLock
 }
 
 BOOL UNIFAC_Create( ) {
-	pErrorMsg = TEXT( "UNIFAC error" );
-	InitializeSRWLock( &ReqSimulationLock );
+	gMain.pErrorMsg = TEXT( "UNIFAC error" );
+	InitializeSRWLock( &gSim.ReqSimulationLock );
 
-	hSimulationEvent = CreateEvent( NULL, FALSE, FALSE, NULL );
-	if( hSimulationEvent == NULL )
+	gSim.hSimulationEvent = CreateEvent( NULL, FALSE, FALSE, NULL );
+	if( gSim.hSimulationEvent == NULL )
 		return FALSE;
 
 	// set aside memory for lines
@@ -2769,33 +3146,36 @@ BOOL UNIFAC_Create( ) {
 		CONST BOOL altYAxis = TRUE;
 
 		count = NUM_THERMO_MODELS * LINE_COMPLEMENT;
-		ListReserve( &GraphLines, count, LIST_PRIORITY_BACK, FALSE );
+		ListReserve( &vars.GraphLines, count, LIST_PRIORITY_BACK, FALSE );
 		AllocGraphEntries( IDEAL_SIM_T,				&tmp, normalYAxis );	AllocGraphEntries( UNIFAC_SIM_T,			&tmp, normalYAxis );
 		AllocGraphEntries( IDEAL_SIM_COI_XWT,		&tmp, altYAxis );		AllocGraphEntries( UNIFAC_SIM_COI_XWT,		&tmp, altYAxis );
 		AllocGraphEntries( IDEAL_SIM_COI_YWT,		&tmp, altYAxis );		AllocGraphEntries( UNIFAC_SIM_COI_YWT,		&tmp, altYAxis );
 		AllocGraphEntries( IDEAL_SIM_COI_RECOVERY,	&tmp, altYAxis );		AllocGraphEntries( UNIFAC_SIM_COI_RECOVERY, &tmp, altYAxis );
 		AllocGraphEntries( IDEAL_SIM_COI_DSTLWT,	&tmp, altYAxis );		AllocGraphEntries( UNIFAC_SIM_COI_DSTLWT,	&tmp, altYAxis );
 
-		AllocGraphEntries( IDEAL_VLE_T_X,			&tmp, normalYAxis );	AllocGraphEntries( UNIFAC_VLE_T_X,			&tmp, normalYAxis );
-		AllocGraphEntries( IDEAL_VLE_T_Y,			&tmp, normalYAxis );	AllocGraphEntries( UNIFAC_VLE_T_Y,			&tmp, normalYAxis );
+		AllocGraphEntries( IDEAL_VLE_T_Xa,			&tmp, normalYAxis );	AllocGraphEntries( IDEAL_VLE_T_Xb,			&tmp, normalYAxis );	
+		AllocGraphEntries( UNIFAC_VLE_T_Xa,			&tmp, normalYAxis );	AllocGraphEntries( UNIFAC_VLE_T_Xb,			&tmp, normalYAxis );
+		
+		AllocGraphEntries( IDEAL_VLE_T_Ya,			&tmp, normalYAxis );	AllocGraphEntries( IDEAL_VLE_T_Yb,			&tmp, normalYAxis );
+		AllocGraphEntries( UNIFAC_VLE_T_Ya,			&tmp, normalYAxis );	AllocGraphEntries( UNIFAC_VLE_T_Yb,			&tmp, normalYAxis );
 	
-		if( GraphLines.size != count )
+		if( vars.GraphLines.size != count )
 			return FALSE;
 	}
 
-	pErrorMsg = TEXT( "Error reading " FILE_SUB_GROUPS );
+	gMain.pErrorMsg = TEXT( "Error reading " FILE_SUB_GROUPS );
 	if( !ReadSubGroups( ) )
 		return FALSE;
 
-	pErrorMsg = TEXT( "Error reading " FILE_MAIN_GROUPS );
+	gMain.pErrorMsg = TEXT( "Error reading " FILE_MAIN_GROUPS );
 	if( !ReadMainGroups( ) )
 		return FALSE;
 
-	pErrorMsg = TEXT( "Error reading " FILE_COMPONENTS );
+	gMain.pErrorMsg = TEXT( "Error reading " FILE_COMPONENTS );
 	if( !ReadComponents( ) )
 		return FALSE;
 
-	pErrorMsg = NULL;
+	gMain.pErrorMsg = NULL;
 	return TRUE;
 }
 
@@ -2803,85 +3183,92 @@ VOID UNIFAC_Shutdown( ) {
 
 	UINT i, count;
 
-	if( Maingroups ) {
+	if( vars.Maingroups ) {
 		INT maxMainGroup = GetMaxIndexableMainGroup( );
-		memfree( ( maxMainGroup+1 ) * ( maxMainGroup+1 ) * sizeof( NumberToken ), Maingroups );
+		memfree( ( maxMainGroup+1 ) * ( maxMainGroup+1 ) * sizeof( NumberToken ), vars.Maingroups );
 	}
 
-	if( UNIFAC.LinearToCompressed ) {
+	if( vars.UNIFAC.LinearToCompressed ) {
 		INT maxSubGroup = GetMaxIndexableSubGroup( );
-		memfree( ( maxSubGroup+1 ) * ( sizeof( UINT ) + sizeof( ComponentPart ) ), UNIFAC.LinearToCompressed );
+		memfree( ( maxSubGroup+1 ) * ( sizeof( UINT )*2 + sizeof( ComponentPart ) ), vars.UNIFAC.LinearToCompressed );
 	}
 	// 	UNIFAC.MixLinearParts is merged with this alloc
 
-	if( BPMemory ) {
-		count = ListSize( &Indexed );
-		memfree( sizeof( CachedBP )*count*2 + 64, BPMemory );
+	if( vars.BPMemory ) {
+		count = ListSize( &gSim.Indexed );
+		memfree( sizeof( CachedBP )*count*2 + 64, vars.BPMemory );
 	}
 
-	count = ListSize( &Indexed );
+	count = ListSize( &gSim.Indexed );
 	for( i=0; i<count; ++i ) {
-		IndexedComponent* indexed = ListPtr( IndexedComponent, &Indexed, i );
+		IndexedComponent* indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
 		ListDeallocate( &indexed->file_parts );
-		memfree( indexed->bytes_name, indexed->name );
+		memfree( indexed->name.allocSize, indexed->name.str );
 	}
 
-	count = ListSize( &GraphLines );
+	count = ListSize( &vars.SubgroupsName );
 	for( i=0; i<count; ++i ) {
-		GraphLine* line = ListPtr( GraphLine, &GraphLines, i );
+		RenderName* name = ListPtr( RenderName, &vars.SubgroupsName, i );
+		memfree( name->allocSize, name->str );
+	}
+
+	count = ListSize( &vars.GraphLines );
+	for( i=0; i<count; ++i ) {
+		GraphLine* line = ListPtr( GraphLine, &vars.GraphLines, i );
 		ListDeallocate( &line->points );
 	}
 
-	ListDeallocate( &Indexed );
-	ListDeallocate( &Simulated );
-	ListDeallocate( &SubgroupsInternal );
-	ListDeallocate( &GraphLines );
-	ListDeallocate( &DistillationLinesPending );
-	ListDeallocate( &VLELinesPending );
-	HashMapDeallocate( &SubgroupsLookup );
+	ListDeallocate( &gSim.Indexed );
+	ListDeallocate( &vars.Simulated );
+	ListDeallocate( &vars.SubgroupsInternal );
+	ListDeallocate( &vars.SubgroupsName );
+	ListDeallocate( &vars.GraphLines );
+	ListDeallocate( &vars.DistillationLinesPending );
+	ListDeallocate( &vars.VLELinesPending );
+	HashMapDeallocate( &vars.SubgroupsLookup );
 
-	ListDeallocate( &UNIFAC.MixCompressedParts );
-	ListDeallocate( &UNIFAC.bytes );
+	ListDeallocate( &vars.UNIFAC.MixCompressedParts );
+	ListDeallocate( &vars.UNIFAC.bytes );
 	
-	if( hSimulationEvent != NULL )
-		CloseHandle( hSimulationEvent );
-	if( hSimulationThread != NULL ) {
+	if( gSim.hSimulationEvent != NULL )
+		CloseHandle( gSim.hSimulationEvent );
+	if( gSim.hSimulationThread != NULL ) {
 		Assert( FALSE );
-		CloseHandle( hSimulationThread );
+		CloseHandle( gSim.hSimulationThread );
 	}
 	
 	// shouldn't do anything, but just to be safe
-	ReqSimulation = SIMULATION_PENDING_SHUTDOWN;
+	gSim.ReqSimulation = SIMULATION_PENDING_SHUTDOWN;
 }
 
 BOOL UNIFAC_LaunchSimulationThread( ) {
 
-#ifdef UNIFAC_TEST
+#if UNIFAC_TEST
 	UINT i,count;
 	IndexedComponent* indexed;
 
-	count = ListSize( &Indexed );
+	count = ListSize( &gSim.Indexed );
 
 	for( i=0; i<count; ++i ) {
-		indexed = ListPtr( IndexedComponent, &Indexed, i );
+		indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
 
 		// the simulation code forces the correct mol fracs for the test case
-		if( !wcscmp( indexed->name, L"C7 (heptane)" ) ) 
+		if( !wcscmp( indexed->name.str, L"C7 (heptane)" ) ) 
 			indexed->input_weight = 50.f;
-		else if( !wcscmp( indexed->name, L"Diethylamine" ) )
+		else if( !wcscmp( indexed->name.str, L"Diethylamine" ) )
 			indexed->input_weight = 50.f;
 	}
 
-	UNIFAC_UpdateReqCOI( );
-	ReqCompute = ( RequestedComputation ) ( COMPUTE_ALL );
-	++ReqSimulation;
+	UNIFAC_UpdateReqCOILocked( -1 );
+	gSim.ReqCompute = ( RequestedComputation ) ( COMPUTE_ALL );
+	++gSim.ReqSimulation;
 
-	if( hSimulationEvent )
-		SetEvent( hSimulationEvent );
+	if( gSim.hSimulationEvent )
+		SetEvent( gSim.hSimulationEvent );
 #endif
 
-	hSimulationThread = CreateThread( NULL, 0, SimulationThread, NULL, 0, NULL );
-	return hSimulationThread != NULL;
+	gSim.hSimulationThread = CreateThread( NULL, 0, SimulationThread, NULL, 0, NULL );
+	return gSim.hSimulationThread != NULL;
 }
 
 VOID UNIFAC_CacheComponentBP( IndexedComponent* i, CachedBP* bp, FLOAT P, FLOAT* lnP, BOOL degC ) {
@@ -2892,6 +3279,8 @@ VOID UNIFAC_CacheComponentBP( IndexedComponent* i, CachedBP* bp, FLOAT P, FLOAT*
 		*lnP = ln( P );
 
 	FLOAT pureBp = PureComponentBP( i, P, *lnP );
+	bp->polarity = pureBp / i->MW;
+
 	if( degC )
 		pureBp -= 273.15f;
 
@@ -2899,38 +3288,64 @@ VOID UNIFAC_CacheComponentBP( IndexedComponent* i, CachedBP* bp, FLOAT P, FLOAT*
 	bp->bpDegC_Or_K = pureBp;
 }
 
-VOID UNIFAC_UpdateReqCOI( ) {
+VOID UNIFAC_UpdateReqCOILocked( INT rawSelectedCOI ) {
 	if( rawSelectedCOI != -1 ) {
-		ReqCOI = rawSelectedCOI;
+		gSim.ReqCOI = rawSelectedCOI;
 		return;
 	}
 
 	// with no selection, default to MVC
 	FLOAT P, lnP;
-	P	= ReqSimP;
+	P	= gSim.ReqSimP;
 	lnP = LnPNotComputed;
 
-	ReqCOI = -1;
+	gSim.ReqCOI = -1;
 	FLOAT minBP = FLT_MAX;
 
 	UINT i,count;
-	count = ListSize( &Indexed );
+	count = ListSize( &gSim.Indexed );
 
 	// this may seem bad to do in here, but the UNIFAC thread will
 	// have to do this computation anyway so hanging is not a problem
 
 	for( i=0; i<count; ++i ) {
-		IndexedComponent* indexed = ListPtr( IndexedComponent, &Indexed, i );
+		IndexedComponent* indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
 
-		if( i==BalanceComponent || indexed->input_weight>0 ) {
+		if( i==gSim.ReqBalanceComponent || indexed->input_weight>0 ) {
 			CachedBP* cbp = indexed->uit_bp;
 			UNIFAC_CacheComponentBP( indexed, cbp, P, &lnP, InDegC );
 
 			// 
 			if( minBP > cbp->bpDegC_Or_K ) {
 				minBP = cbp->bpDegC_Or_K;
-				ReqCOI = i;
+				gSim.ReqCOI = i;
 			}
 		}
 	}
+}
+
+VOID UNIFAC_CanUseVLLEOptions( BOOL* poutHasOrganics, BOOL* poutHasWater ) {
+	
+	BOOL hasOrganics, hasWater;
+	hasOrganics = FALSE;
+	hasWater = FALSE;
+	
+	UINT i,count;
+	count = ListSize( &gSim.Indexed );
+
+	for( i=0; i<count; ++i ) {
+		IndexedComponent* indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
+
+		if( i==gSim.ReqBalanceComponent || indexed->input_weight>0 ) {
+			if( IS_COMPONENT_WATER( indexed ) ) 
+				hasWater = TRUE;
+			else hasOrganics = TRUE;
+			
+			if( hasWater && hasOrganics )
+				break;
+		}
+	}
+
+	*poutHasOrganics = hasOrganics;
+	*poutHasWater = hasWater;
 }

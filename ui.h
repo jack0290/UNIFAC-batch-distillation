@@ -11,10 +11,12 @@ typedef enum {
 	IDEAL_SIM_COI_RECOVERY,		// component of interest recovery wt% in distillate against total wt% distilled
 	IDEAL_SIM_COI_DSTLWT,		// component of interest wt% in combined distillate against total wt% distilled
 
-	IDEAL_VLE_T_X,				// temperature against x mol% in the liquid
-	IDEAL_VLE_T_Y,				// 
+	IDEAL_VLE_T_Xa,				// temperature against x mol% in the liquid
+	IDEAL_VLE_T_Xb,				// not used for ideal solution
+	IDEAL_VLE_T_Ya,				// 
+	IDEAL_VLE_T_Yb,				// likewise - needed because the line count for different thermo models must be the same
 	IDEAL_START		= IDEAL_SIM_T,
-	IDEAL_END		= IDEAL_VLE_T_Y,
+	IDEAL_END		= IDEAL_VLE_T_Yb,
 
 	UNIFAC_SIM_T,				// all the same as above, using non-ideal solution in liquid, ideal gas in vapour
 	UNIFAC_SIM_COI_XWT,			// 
@@ -22,13 +24,15 @@ typedef enum {
 	UNIFAC_SIM_COI_RECOVERY,	//
 	UNIFAC_SIM_COI_DSTLWT,		//
 
-	UNIFAC_VLE_T_X,				//
-	UNIFAC_VLE_T_Y,				//
+	UNIFAC_VLE_T_Xa,			// phase alpha
+	UNIFAC_VLE_T_Xb,			//
+	UNIFAC_VLE_T_Ya,			//
+	UNIFAC_VLE_T_Yb,			//
 	UNIFAC_START	= UNIFAC_SIM_T,
-	UNIFAC_END		= UNIFAC_VLE_T_Y,
+	UNIFAC_END		= UNIFAC_VLE_T_Yb,
 
 	LINE_DISTILLATION_COUNT = ( 1+IDEAL_SIM_COI_DSTLWT - IDEAL_SIM_T ) + ( 1+UNIFAC_SIM_COI_DSTLWT - UNIFAC_SIM_T ),
-	LINE_VLE_COUNT			= ( 1+IDEAL_VLE_T_Y - IDEAL_VLE_T_X ) + ( 1+UNIFAC_VLE_T_Y - UNIFAC_VLE_T_X ),
+	LINE_VLE_COUNT			= ( 1+IDEAL_VLE_T_Yb - IDEAL_VLE_T_Xa ) + ( 1+UNIFAC_VLE_T_Yb - UNIFAC_VLE_T_Xa ),
 	LINE_COMPLEMENT			= LINE_DISTILLATION_COUNT + LINE_VLE_COUNT,
 	
 	NUM_THERMO_MODELS		= 2		// ideal, UNIFAC
@@ -66,9 +70,15 @@ typedef struct {
 	SRWLOCK lock;		// only locks the lines list
 } GraphPaper;
 
-extern GraphPaper Distillation;
-extern GraphPaper VLE;
-extern INT		  rawSelectedCOI;		// last selected COI. ReqCOI is the computed cached one.
+/// threaded
+typedef struct {
+	BYTE	   pad0[ cacheline ];
+	GraphPaper Distillation;
+	BYTE	   pad1[ cacheline ];	// simulation thread can lock one of these and write results while rendering thread adjusts scales of the other
+	GraphPaper VLE;
+} InsulatedGlobalUIData;
+
+extern InsulatedGlobalUIData gUI;
 
 extern UINT GraphIDToRenderSlot( LineID id );
 extern LRESULT CALLBACK UI_WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam );

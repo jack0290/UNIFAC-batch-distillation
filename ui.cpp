@@ -5,7 +5,7 @@
 #include <gdiplus.h>
 using namespace Gdiplus;
 
-#ifdef SUPPRESS_WARNINGS
+#if SUPPRESS_WARNINGS
 #pragma warning( disable : 4244 )		// '=': conversion from 'double' to 'FLOAT', possible loss of data
 #pragma warning( disable : 4389 )		// '==': signed/unsigned mismatch
 #pragma warning( disable : 4018 )		// '<': signed/unsigned mismatch
@@ -14,9 +14,7 @@ using namespace Gdiplus;
 #endif
 
 /// globals
-GraphPaper Distillation;
-GraphPaper VLE;
-INT rawSelectedCOI;
+InsulatedGlobalUIData gUI;
 
 /// file-only
 typedef enum {
@@ -41,9 +39,11 @@ typedef struct {
 	Pen* pen;
 } LineRenderData;
 
+#define REDUNDANT_PRINTS 1		// a couple of places queue a simulation and a print. the print is redundant but increases responsiveness
+
 #define AssignGDIResource( GDIType, StaticPtr, ... )					\
 	StaticPtr = new GDIType( __VA_ARGS__ );								\
-	ListPushBack( &GDIResources, 32, LIST_PRIORITY_BACK, &StaticPtr )
+	ListPushBack( &vars.GDIResources, 32, LIST_PRIORITY_BACK, &StaticPtr )
 
 #define InitGDIResource( GDIType, StaticPtr, ... )						\
 	AssignGDIResource( GDIType, StaticPtr, __VA_ARGS__ );				\
@@ -66,107 +66,118 @@ BOOL UI_Create( );
 VOID UI_Shutdown( );
 VOID UI_QueuePaint( );
 
-static Size			defaultFontSize;
-static Size			windowSize;
-static Graphics*	graphics;
-static Bitmap*		offscreen;			// not in the usual GDI resource list
-static HFONT		hDefaultFont;
-static List			GDIResources;		// GdiplusBase*; Pens, Brushes, Fonts, etc
+typedef struct {
+	BYTE		pad0[ cacheline ];
+	HFONT		hDefaultFont;
+	List		GDIResources;		// GdiplusBase*; Pens, Brushes, Fonts, etc
+	Size		defaultFontSize;
+	Bitmap*		offscreen;			// not in the usual GDI resource list
+	Graphics*	graphics;
+	Size		windowSize;
 
-static UIElement	uicomponent;		// dropdown for components
-static UIElement	uiweight;			// the edit for the wt%
-static UIElement	uiweightspin;		// updown arrows, for refinement of the wt%
-static UIElement	uibalance;			// makes the selected component the balance
-static UIElement	uicoi;				// makes the selected component the component of interest
-static UIElement	uipressure;			// [gap] then pressure in kPa
-static UIElement	uipressurespin;		// updown arrows
-static UIElement	uiplates;			// extra plates
-static UIElement	uiplatespin;		// updown arrows
-static UIElement	uitoggleview;		// toggle between distillation simulation and VLE data
+	UIElement	uicomponent;		// dropdown for components
+	UIElement	uiweight;			// the edit for the wt%
+	UIElement	uiweightspin;		// updown arrows, for refinement of the wt%
+	UIElement	uibalance;			// makes the selected component the balance
+	UIElement	uicoi;				// makes the selected component the component of interest
+	UIElement	uipressure;			// [gap] then pressure in kPa
+	UIElement	uipressurespin;		// updown arrows
+	UIElement	uiplates;			// extra plates
+	UIElement	uiplatespin;		// updown arrows
+	UIElement	uitoggleview;		// toggle between distillation simulation and VLE data
 
-static UIElement	uihidecomponents;	// hide the list of modelled components
-static UIElement	uihideunifac;		// show unifac model
-static UIElement	uihideideal;		// show ideal solution model
+	UIElement	uihidecomponents;	// hide the list of modelled components
+	UIElement	uihideunifac;		// show unifac model
+	UIElement	uihideideal;		// show ideal solution model
 
-static UIElement	uihideliquidpurities;	// residue and distillate purity
-static UIElement	uihidevapourpurity;	// immediate vapour purity
-static UIElement	uihiderecovery;		// total COI recovery
+	UIElement	uivlle;				// VLLE
+	UIElement	uidryorganics;		// assume organic phase is free of water
+	UIElement	uipurewater;		// assume water phase is free of organics. poor predictions with polar organics
 
-static UINT			numUIElements;	
-static BOOL			blockEditMessage;	// stop any edit callbacks
-static BOOL			drawVLE;			// if false (default), draw distillation simulation
-static List			pathPointList;		// PointF; used when converting axis space to screen space
-static List			pathRenderData;		// LineRenderData
-static MissingInteraction missingInteractions[ MAX_MISSING_INTERACTIONS ];
-static UINT			numMissingInteractions;
+	UIElement	uihideliquidpurities;	// residue and distillate purity
+	UIElement	uihidevapourpurity;	// immediate vapour purity
+	UIElement	uihiderecovery;		// total COI recovery
+
+	UINT			numUIElements;
+	BOOL			blockEditMessage;	// stop any edit callbacks
+	BOOL			drawVLE;			// if false (default), draw distillation simulation
+	INT				rawSelectedCOI;		// last selected COI. ReqCOI is the computed cached one.
+
+	List			pathPointList;		// PointF; used when converting axis space to screen space
+	List			pathRenderData;		// LineRenderData
+	MissingInteraction missingInteractions[MAX_MISSING_INTERACTIONS];
+	UINT			numMissingInteractions;
 
 #define DefLGap (8)		// usually x values
 #define DefSGap (2)		// usually y
 
-// dynamically allocated
-static FontFamily* ff_segoe;
-static Font* segoe_8;
-static Font* segoe_8_bold;
-static Font* segoe_dh;
-static Font* segoe_dh_bold;
+	// dynamically allocated
+	FontFamily* ff_segoe;
+	Font* segoe_8;
+	Font* segoe_8_bold;
+	Font* segoe_dh;
+	Font* segoe_dh_bold;
 
-// around the UI/legend
-static Pen*			pen_topWindowBar;
-static Pen*			pen_InfoIdealDash;
-static Pen*			pen_InfoUNIFACLine;
-static SolidBrush*	brush_UIText;
-static SolidBrush*  brush_componentText;
-static SolidBrush*  brush_COIIsMVCText;
-static SolidBrush*  brush_COIIsSelectedText;
-static SolidBrush*  brush_componentListBg;
-static Pen*			brush_componentListOutline;
-static SolidBrush*  brush_legendText;
-static SolidBrush*	brush_warningText;
+	// around the UI/legend
+	Pen* pen_topWindowBar;
+	Pen* pen_InfoIdealDash;
+	Pen* pen_InfoUNIFACLine;
+	SolidBrush* brush_UIText;
+	SolidBrush* brush_componentText;
+	SolidBrush* brush_COIIsMVCText;
+	SolidBrush* brush_COIIsSelectedText;
+	SolidBrush* brush_componentListBg;
+	Pen* brush_componentListOutline;
+	SolidBrush* brush_legendText;
+	SolidBrush* brush_warningText;
 
-// axis and grid lines
-static Pen*			pen_axis;
-static SolidBrush*	brush_axisArrow;
-static Pen*			pen_denomLineBold;
-static Pen*			pen_denomLineNormal;
-static Pen*			pen_denomNotch;
-static SolidBrush*	bruch_notchValue;
+	// axis and grid lines
+	Pen* pen_axis;
+	SolidBrush* brush_axisArrow;
+	Pen* pen_denomLineBold;
+	Pen* pen_denomLineNormal;
+	Pen* pen_denomNotch;
+	SolidBrush* brush_notchValue;
 
-// ideal solution
-static Pen*			pen_idealT;
-static Pen*			pen_idealxWt;
-static Pen*			pen_idealyWt;
-static Pen*			pen_idealRecovery;
-static Pen*			pen_idealDistillateWt;
-static Pen*			pen_idealVLEx;
-static Pen*			pen_idealVLEy;
+	// ideal solution
+	Pen* pen_idealT;
+	Pen* pen_idealxWt;
+	Pen* pen_idealyWt;
+	Pen* pen_idealRecovery;
+	Pen* pen_idealDistillateWt;
+	Pen* pen_idealVLEx;
+	Pen* pen_idealVLEy;
 
-// UNIFAC
-static Pen*			pen_UNIFACT;
-static Pen*			pen_UNIFACxWt;
-static Pen*			pen_UNIFACyWt;
-static Pen*			pen_UNIFACRecovery;
-static Pen*			pen_UNIFACDistillateWt;
-static Pen*			pen_UNIFACVLEx;
-static Pen*			pen_UNIFACVLEy;
+	// UNIFAC
+	Pen* pen_UNIFACT;
+	Pen* pen_UNIFACxWt;
+	Pen* pen_UNIFACyWt;
+	Pen* pen_UNIFACRecovery;
+	Pen* pen_UNIFACDistillateWt;
+	Pen* pen_UNIFACVLEx;
+	Pen* pen_UNIFACVLEy;
 
-// for both UNIFAC and ideal solution
-static GraphicsPath* path_Lines;
-static Pen*			pen_lineLookup[ LINE_COMPLEMENT ];
+	// for both UNIFAC and ideal solution
+	GraphicsPath* path_Lines;
+	Pen* pen_lineLookup[LINE_COMPLEMENT];
+} InsulatedUILocalData;
+
+static InsulatedUILocalData vars;
 
 RequestedComputation CalcNextReqCompute( ) {
 	UINT req = COMPUTE_NONE;
 
-	if( SendMessage( uihideideal.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
-		req |= drawVLE ? COMPUTE_IDEAL_VLE : COMPUTE_IDEAL_SIMULATION;
-	if( SendMessage( uihideunifac.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
-		req |= drawVLE ? COMPUTE_UNIFAC_VLE : COMPUTE_UNIFAC_SIMULATION;
+	if( SendMessage( vars.uihideideal.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
+		req |= vars.drawVLE ? COMPUTE_IDEAL_VLE : COMPUTE_IDEAL_SIMULATION;
+	if( SendMessage( vars.uihideunifac.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
+		req |= vars.drawVLE ? COMPUTE_UNIFAC_VLE : COMPUTE_UNIFAC_SIMULATION;
 
 	return ( RequestedComputation ) req;
 }
 
 static BOOL CreateUIElement( UIElement* element, UIElementType type, INT x, INT y, INT w, INT h, LPCTCHAR optWindowText ) {
 	
-	element->message_id = 1000 + numUIElements;
+	element->message_id = 1000 + vars.numUIElements;
 	element->x = x;		element->y = y;
 	element->w = w;		element->h = h;
 	element->custom_data = 0;
@@ -210,12 +221,12 @@ static BOOL CreateUIElement( UIElement* element, UIElementType type, INT x, INT 
 	};
 
 	element->hwnd = CreateWindowEx( exStyle, className, NULL, WS_CHILD | WS_VISIBLE | style, 
-		x, y, w, h, hParentWnd, (HMENU) element->message_id, hInstanceApp, NULL );
-
-	++numUIElements;
+		x, y, w, h, gMain.hParentWnd, (HMENU) element->message_id, gMain.hInstanceApp, NULL );
+	
+	++vars.numUIElements;
 
 	if( element->hwnd != NULL ) {
-		SendMessage( element->hwnd, WM_SETFONT, ( WPARAM ) hDefaultFont, TRUE );
+		SendMessage( element->hwnd, WM_SETFONT, ( WPARAM ) vars.hDefaultFont, TRUE );
 
 		if( optWindowText )
 			SendMessage( element->hwnd, WM_SETTEXT, 0, ( LPARAM ) optWindowText );
@@ -326,33 +337,40 @@ static VOID DrawAxisArrow( CONST Brush* brush, CONST PointF* point, FLOAT size, 
 		points[2] = PointF( point->X + size*0.5f, point->Y + size);		// bottom right
 	}
 
-	SmoothingMode oldSmoothing = graphics->GetSmoothingMode( );
-	graphics->SetSmoothingMode( SmoothingModeAntiAlias );
-	graphics->FillPolygon( brush, points, ARRAYSIZE( points ) );
-	graphics->SetSmoothingMode( oldSmoothing );
+	SmoothingMode oldSmoothing = vars.graphics->GetSmoothingMode( );
+	vars.graphics->SetSmoothingMode( SmoothingModeAntiAlias );
+	vars.graphics->FillPolygon( brush, points, ARRAYSIZE( points ) );
+	vars.graphics->SetSmoothingMode( oldSmoothing );
 }
 
 static VOID BuildGraphLines( GraphPaper* graph ) {
 
-	ListClearMaintainAlloc( &pathPointList, LIST_PRIORITY_BACK );
-	ListClearMaintainAlloc( &pathRenderData, LIST_PRIORITY_BACK );
+	ListClearMaintainAlloc( &vars.pathPointList, LIST_PRIORITY_BACK );
+	ListClearMaintainAlloc( &vars.pathRenderData, LIST_PRIORITY_BACK );
 
 	FLOAT fRawMin, fRawMax;
 	fRawMin = FLT_MAX;
 	fRawMax = -FLT_MAX;
 
+	// better do this outside the lock, not sure of cost
+	vars.uihideliquidpurities.custom_data = SendMessage( vars.uihideliquidpurities.hwnd, BM_GETCHECK, 0, 0 );
+	vars.uihidevapourpurity.custom_data = SendMessage( vars.uihidevapourpurity.hwnd, BM_GETCHECK, 0, 0 );
+	vars.uihiderecovery.custom_data = SendMessage( vars.uihiderecovery.hwnd, BM_GETCHECK, 0, 0 );
+	vars.uihideideal.custom_data = SendMessage( vars.uihideideal.hwnd, BM_GETCHECK, 0, 0 );
+	vars.uihideunifac.custom_data = SendMessage( vars.uihideunifac.hwnd, BM_GETCHECK, 0, 0 );
+
 	// handle synced operations first (the lines)
 	AcquireSRWLockShared( &graph->lock );
 	{
 		// (also, this is synced)
-		numMissingInteractions = graph->rnumMissing;
+		vars.numMissingInteractions = graph->rnumMissing;
 
-		if( numMissingInteractions > 0 ) {
-			UINT clampedMissing = numMissingInteractions;
+		if( vars.numMissingInteractions > 0 ) {
+			UINT clampedMissing = vars.numMissingInteractions;
 			if( clampedMissing > ARRAYSIZE( graph->rmissing ) )
 				clampedMissing = ARRAYSIZE( graph->rmissing );
 
-			memcpy_s( missingInteractions, sizeof( missingInteractions ), graph->rmissing, sizeof( MissingInteraction ) * clampedMissing );
+			memcpy_s( vars.missingInteractions, sizeof( vars.missingInteractions ), graph->rmissing, sizeof( MissingInteraction ) * clampedMissing );
 		}
 
 		UINT gl, glcount;
@@ -362,7 +380,7 @@ static VOID BuildGraphLines( GraphPaper* graph ) {
 		lines = &graph->lines;
 		glcount = ListSize( lines );
 
-		ListReserve( &pathRenderData, glcount, LIST_PRIORITY_BACK, FALSE );
+		ListReserve( &vars.pathRenderData, glcount, LIST_PRIORITY_BACK, FALSE );
 		LineRenderData tmpRender;
 
 		// for now, only do this on the y axis (Temperature)
@@ -390,17 +408,17 @@ static VOID BuildGraphLines( GraphPaper* graph ) {
 			case IDEAL_SIM_COI_DSTLWT:
 			case UNIFAC_SIM_COI_XWT:
 			case UNIFAC_SIM_COI_DSTLWT:
-				shouldDraw = SendMessage( uihideliquidpurities.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED;
+				shouldDraw = vars.uihideliquidpurities.custom_data != BST_CHECKED;
 				break;
 
 			case IDEAL_SIM_COI_YWT:
 			case UNIFAC_SIM_COI_YWT:
-				shouldDraw = SendMessage( uihidevapourpurity.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED;
+				shouldDraw = vars.uihidevapourpurity.custom_data != BST_CHECKED;
 				break;
 
 			case IDEAL_SIM_COI_RECOVERY:
 			case UNIFAC_SIM_COI_RECOVERY:
-				shouldDraw = SendMessage( uihiderecovery.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED;
+				shouldDraw = vars.uihiderecovery.custom_data != BST_CHECKED;
 				break;
 
 			default:
@@ -410,10 +428,10 @@ static VOID BuildGraphLines( GraphPaper* graph ) {
 			if( shouldDraw ) {
 				// second test
 				if( id >= IDEAL_START && id <= IDEAL_END ) {
-					shouldDraw = SendMessage( uihideideal.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED;
+					shouldDraw = vars.uihideideal.custom_data != BST_CHECKED;
 				}
 				else if( id >= UNIFAC_START && id <= UNIFAC_END ) {
-					shouldDraw = SendMessage( uihideunifac.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED;
+					shouldDraw = vars.uihideunifac.custom_data != BST_CHECKED;
 				}
 			}
 
@@ -424,21 +442,21 @@ static VOID BuildGraphLines( GraphPaper* graph ) {
 
 			if( shouldDraw ) {
 				// for this line, record the start and end position in the point list
-				tmpRender.startIndex	= ListSize( &pathPointList );
+				tmpRender.startIndex	= ListSize( &vars.pathPointList );
 				tmpRender.count			= count;
-				tmpRender.pen			= pen_lineLookup[ id ];
+				tmpRender.pen			= vars.pen_lineLookup[ id ];
 				tmpRender.renderOnAltYAxis = line->altYAxis;
 
 				// set aside needed space in point list
-				ListReserve( &pathPointList, pathPointList.size + count, LIST_PRIORITY_BACK, FALSE );
-				pathPointList.size += count;
+				ListReserve( &vars.pathPointList, vars.pathPointList.size + count, LIST_PRIORITY_BACK, FALSE );
+				vars.pathPointList.size += count;
 
 				// now copy it over
 				// we do this so the simulation thread doesn't hang while waiting for us to draw lines - minimise time spent in this lock
-				memcpy_s( ListPtr( PointF, &pathPointList, tmpRender.startIndex ), count * sizeof( PointF ), 
+				memcpy_s( ListPtr( PointF, &vars.pathPointList, tmpRender.startIndex ), count * sizeof( PointF ), 
 					ListPtr( PointF, points, 0 ), count * sizeof( PointF ) );
 
-				ListPushBack( &pathRenderData, 4, LIST_PRIORITY_BACK, &tmpRender );
+				ListPushBack( &vars.pathRenderData, 4, LIST_PRIORITY_BACK, &tmpRender );
 			}
 
 			// even if we aren't drawing, compute min/max so the scales don't change
@@ -455,7 +473,7 @@ static VOID BuildGraphLines( GraphPaper* graph ) {
 	if( fRawMin != FLT_MAX && fRawMax != -FLT_MAX ) {
 
 		// for VLE, draw a zoomed in graph
-		if( drawVLE ) {
+		if( vars.drawVLE ) {
 			fRawMin = fRawMin;
 			fRawMax = fRawMax;
 		}
@@ -483,8 +501,8 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 	CONST FLOAT			arrowSize = 8.f;
 
 	// four corners
-	PointF topLeft		( uicomponent.x + DefLGap*3.5f, uipressure.y + uipressure.h + DefLGap );
-	PointF bottomRight	( windowSize.Width - ( topLeft.X - arrowSize ), windowSize.Height - topLeft.X );
+	PointF topLeft		( vars.uicomponent.x + DefLGap*3.5f, vars.uipressure.y + vars.uipressure.h + DefLGap );
+	PointF bottomRight	( vars.windowSize.Width - ( topLeft.X - arrowSize ), vars.windowSize.Height - topLeft.X );
 	// new change: take off arrow size here, so there's not so much whitespace
 	// new change: needed because the 'equal gap' is done based off the arrow tip, not the axis itself
 
@@ -493,11 +511,11 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 
 	// draw the primary x and y axis
 	{
-		graphics->DrawLine( pen_axis, bottomLeft, topLeft );
-		graphics->DrawLine( pen_axis, bottomLeft, bottomRight );
+		vars.graphics->DrawLine( vars.pen_axis, bottomLeft, topLeft );
+		vars.graphics->DrawLine( vars.pen_axis, bottomLeft, bottomRight );
 
-		DrawAxisArrow( brush_axisArrow, &topLeft, arrowSize, FALSE );
-		DrawAxisArrow( brush_axisArrow, &bottomRight, arrowSize, TRUE );
+		DrawAxisArrow( vars.brush_axisArrow, &topLeft, arrowSize, FALSE );
+		DrawAxisArrow( vars.brush_axisArrow, &bottomRight, arrowSize, TRUE );
 	}
 
 	// set where the components list will draw
@@ -510,15 +528,15 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 	topRight.X -= ( arrowSize + DefLGap );
 	bottomRight.X -= ( arrowSize + DefLGap );
 
-	GraphPaper* graph = ( drawVLE ) ? ( &VLE ) : ( &Distillation );
+	GraphPaper* graph = ( vars.drawVLE ) ? ( &gUI.VLE ) : ( &gUI.Distillation );
 	BuildGraphLines( graph );
 
 	// if wanted, draw the alternative y axis line
 	// this is down here because it looks weird if it uses the untrimmed bottomRight/topRight
 	CONST BOOL useAltYAxis = graph->altY.rawMin != graph->altY.rawMax;
 	if( useAltYAxis ) {
-		graphics->DrawLine( pen_axis, bottomRight, topRight );
-		DrawAxisArrow( brush_axisArrow, &topRight, arrowSize, FALSE );
+		vars.graphics->DrawLine( vars.pen_axis, bottomRight, topRight );
+		DrawAxisArrow( vars.brush_axisArrow, &topRight, arrowSize, FALSE );
 	}
 	CONST FLOAT altAxisShift = topRight.X - topLeft.X;
 
@@ -585,7 +603,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 					// when we're progressing horizontally, we're drawing vertical lines
 				}
 				else {
-					graphics->DrawLine( useBold ? ( pen_denomLineBold ) : ( pen_denomLineNormal ), lineStart, lineEnd );
+					vars.graphics->DrawLine( useBold ? ( vars.pen_denomLineBold ) : ( vars.pen_denomLineNormal ), lineStart, lineEnd );
 				}
 			}
 
@@ -604,7 +622,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 				notchEnd.X += arrowSize*0.5f;		// drawing horizontal lines
 			}
 
-			graphics->DrawLine( pen_denomNotch, notchStart, notchEnd );
+			vars.graphics->DrawLine( vars.pen_denomNotch, notchStart, notchEnd );
 
 			// if we're drawing horizontal lines and using the alt axis, draw the notch
 			if( useAltYAxis && isProgressingVertically ) {
@@ -615,7 +633,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 				notchStart.X += altAxisShift;		// shift to y axis on the right side of the page
 				notchEnd.X += altAxisShift;
 
-				graphics->DrawLine( pen_denomNotch, notchStart, notchEnd );
+				vars.graphics->DrawLine( vars.pen_denomNotch, notchStart, notchEnd );
 
 				notchStart.X = oldSX;				// restore back to the left side
 				notchEnd.X = oldEX;
@@ -639,7 +657,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 			swprintf_s( buffer, ARRAYSIZE( buffer ), L"%g", value );
 
 			INT len = wcslen( buffer );
-			graphics->MeasureString( buffer, len, segoe_dh, layoutRect, &boundingBox );
+			vars.graphics->MeasureString( buffer, len, vars.segoe_dh, layoutRect, &boundingBox );
 
 			if( !isProgressingVertically ) {
 				notchStart.X -= boundingBox.Width*0.5f;
@@ -649,7 +667,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 				notchStart.X -= boundingBox.Width;
 			}
 
-			graphics->DrawString( buffer, len, segoe_dh, notchStart, bruch_notchValue );
+			vars.graphics->DrawString( buffer, len, vars.segoe_dh, notchStart, vars.brush_notchValue );
 
 			// finally, do the value for the alt y axis
 			// don't draw the minimum (i=0) since it will overlap with the axis arrow (bottom right)
@@ -660,64 +678,64 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 				value = graph->altY.smin + i * graph->altY.step;
 				swprintf_s( buffer, ARRAYSIZE( buffer ), L"%g", value );
 
-				graphics->DrawString( buffer, -1, segoe_dh, notchEnd, bruch_notchValue );
+				vars.graphics->DrawString( buffer, -1, vars.segoe_dh, notchEnd, vars.brush_notchValue );
 			}
 		}
 	}
 
 	// finally, draw the axis labels
 	if( graph->x.label ) {
-		PointF labelPoint( midPoint.X, windowSize.Height - ( DefSGap + segoe_dh_bold->GetHeight( graphics ) ) );
+		PointF labelPoint( midPoint.X, vars.windowSize.Height - ( DefSGap + vars.segoe_dh_bold->GetHeight( vars.graphics ) ) );
 
 		INT len = wcslen( graph->x.label );
-		graphics->MeasureString( graph->x.label, len, segoe_dh_bold, layoutRect, &boundingBox );
+		vars.graphics->MeasureString( graph->x.label, len, vars.segoe_dh_bold, layoutRect, &boundingBox );
 
 		// center about mid point
 		labelPoint.X -= boundingBox.Width*0.5f;
-		graphics->DrawString( graph->x.label, len, segoe_dh_bold, labelPoint, bruch_notchValue );
+		vars.graphics->DrawString( graph->x.label, len, vars.segoe_dh_bold, labelPoint, vars.brush_notchValue );
 	}
 
 	if( graph->y.label ) {
-		GraphicsState state = graphics->Save( );
+		GraphicsState state = vars.graphics->Save( );
 		PointF labelPoint( 0.f, midPoint.Y );
 
-		graphics->TranslateTransform( labelPoint.X, labelPoint.Y );
-		graphics->RotateTransform( -90.f );
+		vars.graphics->TranslateTransform( labelPoint.X, labelPoint.Y );
+		vars.graphics->RotateTransform( -90.f );
 
 		INT len = wcslen( graph->y.label );
-		graphics->MeasureString( graph->y.label, len, segoe_dh_bold, layoutRect, &boundingBox );
+		vars.graphics->MeasureString( graph->y.label, len, vars.segoe_dh_bold, layoutRect, &boundingBox );
 
 		// the negative doesn't make sense to me here since 0 should give no clearance with the window border
-		graphics->DrawString( graph->y.label, len, segoe_dh_bold, PointF( -boundingBox.Width*0.5f, -DefSGap ), bruch_notchValue );
-		graphics->Restore( state );
+		vars.graphics->DrawString( graph->y.label, len, vars.segoe_dh_bold, PointF( -boundingBox.Width*0.5f, -DefSGap ), vars.brush_notchValue );
+		vars.graphics->Restore( state );
 	}
 
 	if( graph->altY.label ) {
-		GraphicsState state = graphics->Save( );
-		PointF labelPoint( windowSize.Width, midPoint.Y );
+		GraphicsState state = vars.graphics->Save( );
+		PointF labelPoint( vars.windowSize.Width, midPoint.Y );
 
-		graphics->TranslateTransform( labelPoint.X, labelPoint.Y );
-		graphics->RotateTransform( 90.f );
+		vars.graphics->TranslateTransform( labelPoint.X, labelPoint.Y );
+		vars.graphics->RotateTransform( 90.f );
 
 		INT len = wcslen( graph->altY.label );
-		graphics->MeasureString( graph->altY.label, len, segoe_dh_bold, layoutRect, &boundingBox );
+		vars.graphics->MeasureString( graph->altY.label, len, vars.segoe_dh_bold, layoutRect, &boundingBox );
 
-		graphics->DrawString( graph->altY.label, len, segoe_dh_bold, PointF( -boundingBox.Width*0.5f, 0.f ), bruch_notchValue );
-		graphics->Restore( state );
+		vars.graphics->DrawString( graph->altY.label, len, vars.segoe_dh_bold, PointF( -boundingBox.Width*0.5f, 0.f ), vars.brush_notchValue );
+		vars.graphics->Restore( state );
 	}
 
 	// now we can finally draw the lines that we built earlier
-	SmoothingMode prevSmoothing = graphics->GetSmoothingMode( );
-	graphics->SetSmoothingMode( SmoothingModeAntiAlias );
+	SmoothingMode prevSmoothing = vars.graphics->GetSmoothingMode( );
+	vars.graphics->SetSmoothingMode( SmoothingModeAntiAlias );
 
 	UINT rl, rlcount;
 	LineRenderData* data;
 
-	rlcount = ListSize( &pathRenderData );
+	rlcount = ListSize( &vars.pathRenderData );
 
 	for( rl=0; rl<rlcount; ++rl ) {
 
-		data = ListPtr( LineRenderData, &pathRenderData, rl );
+		data = ListPtr( LineRenderData, &vars.pathRenderData, rl );
 		
 		FLOAT minX, minY, maxX, maxY;
 
@@ -741,7 +759,7 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 		count = data->count;
 
 		for( i=0; i<count; ++i ) {
-			writePoint	= ListPtr( PointF, &pathPointList, start + i );
+			writePoint	= ListPtr( PointF, &vars.pathPointList, start + i );
 			tmpPoint	= *writePoint;
 			tmpPoint.X	= FRemapExtrapolate( tmpPoint.X, minX, maxX, bottomLeft.X, bottomRight.X );
 			tmpPoint.Y	= FRemapExtrapolate( tmpPoint.Y, minY, maxY, bottomLeft.Y, topLeft.Y );
@@ -749,26 +767,26 @@ static VOID DrawGraphPaper( PointF* informationPoint ) {
 			*writePoint = tmpPoint;
 		}
 
-		path_Lines->Reset( );
-		path_Lines->AddLines( ListPtr( PointF, &pathPointList, start ), count );
-		graphics->DrawPath( data->pen, path_Lines );
+		vars.path_Lines->Reset( );
+		vars.path_Lines->AddLines( ListPtr( PointF, &vars.pathPointList, start ), count );
+		vars.graphics->DrawPath( data->pen, vars.path_Lines );
 	}
 
-	graphics->SetSmoothingMode( prevSmoothing );
+	vars.graphics->SetSmoothingMode( prevSmoothing );
 }
 
 static VOID DrawLegendItem( LPCWSTR text, UIElement* uibase, CONST Pen* linePen, PointF* colorPosL, PointF* colorPosR, PointF* textPos ) {
 	
 	colorPosL->Y = colorPosR->Y = uibase->y + uibase->h * 0.5f;
-	textPos->Y	 = colorPosR->Y - segoe_dh_bold->GetHeight( graphics )*0.5f;
+	textPos->Y	 = colorPosR->Y - vars.segoe_dh_bold->GetHeight( vars.graphics )*0.5f;
 
-	graphics->DrawLine( linePen, *colorPosL, *colorPosR );
-	graphics->DrawString( text, -1, segoe_dh_bold, *textPos, brush_legendText );
+	vars.graphics->DrawLine( linePen, *colorPosL, *colorPosR );
+	vars.graphics->DrawString( text, -1, vars.segoe_dh_bold, *textPos, vars.brush_legendText );
 }
 
 static VOID Paint( ) {
-	graphics->Clear( Color( 255, 255, 255, 255 ) );
-	graphics->SetTextRenderingHint( TextRenderingHintClearTypeGridFit );
+	vars.graphics->Clear( Color( 255, 255, 255, 255 ) );
+	vars.graphics->SetTextRenderingHint( TextRenderingHintClearTypeGridFit );
 
 	UINT i, count;
 	PointF informationPoint;
@@ -784,55 +802,55 @@ static VOID Paint( ) {
 	*/
 	{
 		// top line of the window (not the graph)
-		graphics->DrawLine( pen_topWindowBar, 0, 0, windowSize.Width, 0 );
+		vars.graphics->DrawLine( vars.pen_topWindowBar, 0, 0, vars.windowSize.Width, 0 );
 
-		PointF      headerPoint( uicomponent.x, uicomponent.y - DefSGap - segoe_dh->GetHeight( graphics ) );
+		PointF      headerPoint( vars.uicomponent.x, vars.uicomponent.y - DefSGap - vars.segoe_dh->GetHeight( vars.graphics ) );
 		LPCWSTR		string;
 		INT stringLen;
 
 		// above the component dropdown
 		string = L"Component";		stringLen = wcslen( string );
-		graphics->DrawString( string, stringLen, segoe_dh_bold, headerPoint, brush_UIText );
+		vars.graphics->DrawString( string, stringLen, vars.segoe_dh_bold, headerPoint, vars.brush_UIText );
 
 		// above the text input
-		headerPoint.X = uiweight.x;
+		headerPoint.X = vars.uiweight.x;
 		string = L"Weight%";		stringLen = wcslen( string );
-		graphics->DrawString( string, stringLen, segoe_dh_bold, headerPoint, brush_UIText );
+		vars.graphics->DrawString( string, stringLen, vars.segoe_dh_bold, headerPoint, vars.brush_UIText );
 
 		// pressure
-		headerPoint.X = uipressure.x;
+		headerPoint.X = vars.uipressure.x;
 		string = L"P (kPa)";		stringLen = wcslen( string );
-		graphics->DrawString( string, stringLen, segoe_dh_bold, headerPoint, brush_UIText );
+		vars.graphics->DrawString( string, stringLen, vars.segoe_dh_bold, headerPoint, vars.brush_UIText );
 
-		headerPoint.X = uiplates.x;
+		headerPoint.X = vars.uiplates.x;
 		string = L"Plates";		stringLen = wcslen( string );
-		graphics->DrawString( string, stringLen, segoe_dh_bold, headerPoint, brush_UIText );
+		vars.graphics->DrawString( string, stringLen, vars.segoe_dh_bold, headerPoint, vars.brush_UIText );
 
 		// the little lines beside the checkboxes
 		PointF lineStart, lineEnd;
-		lineStart.X = uihideunifac.x - DefLGap * 3.f;
-		lineEnd.X	= uihideunifac.x - DefLGap;
+		lineStart.X = vars.uihideunifac.x - DefLGap * 3.f;
+		lineEnd.X	= vars.uihideunifac.x - DefLGap;
 
-		lineStart.Y = lineEnd.Y = uihideunifac.y + ( uihideunifac.h - pen_InfoUNIFACLine->GetWidth( ) )*0.5f;
-		graphics->DrawLine( pen_InfoUNIFACLine, lineStart, lineEnd );
+		lineStart.Y = lineEnd.Y = vars.uihideunifac.y + ( vars.uihideunifac.h - vars.pen_InfoUNIFACLine->GetWidth( ) )*0.5f;
+		vars.graphics->DrawLine( vars.pen_InfoUNIFACLine, lineStart, lineEnd );
 
-		lineStart.Y = lineEnd.Y = uihideideal.y + ( uihideideal.h - pen_InfoIdealDash->GetWidth( ) )*0.5f;
-		graphics->DrawLine( pen_InfoIdealDash, lineStart, lineEnd );
+		lineStart.Y = lineEnd.Y = vars.uihideideal.y + ( vars.uihideideal.h - vars.pen_InfoIdealDash->GetWidth( ) )*0.5f;
+		vars.graphics->DrawLine( vars.pen_InfoIdealDash, lineStart, lineEnd );
 
 		PointF colorPosL, colorPosR, textPos;
 
-		colorPosL.X = uihideliquidpurities.x + uihideliquidpurities.w + DefLGap * 4;
+		colorPosL.X = vars.uihideliquidpurities.x + vars.uihideliquidpurities.w + DefLGap * 4;
 		colorPosR.X = colorPosL.X + DefLGap * 1.5f;
 		textPos.X	= colorPosR.X + DefSGap;
 
 		// draw the legend
-		if( drawVLE ) {
+		if( vars.drawVLE ) {
 
 			// liquid 
 			// vapour
 
-			DrawLegendItem( L"Liquid mol%", &uihideliquidpurities, pen_UNIFACVLEx, &colorPosL, &colorPosR, &textPos );
-			DrawLegendItem( L"Vapour mol%", &uihidevapourpurity, pen_UNIFACVLEy, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Liquid mol%", &vars.uihideliquidpurities, vars.pen_UNIFACVLEx, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Vapour mol%", &vars.uihidevapourpurity, vars.pen_UNIFACVLEy, &colorPosL, &colorPosR, &textPos );
 		}
 		else {
 
@@ -840,9 +858,9 @@ static VOID Paint( ) {
 			// vapour		temperature
 			// recovery
 
-			DrawLegendItem( L"Residue purity", &uihideliquidpurities, pen_UNIFACxWt, &colorPosL, &colorPosR, &textPos );
-			DrawLegendItem( L"Vapour purity", &uihidevapourpurity, pen_UNIFACyWt, &colorPosL, &colorPosR, &textPos );
-			DrawLegendItem( L"Recovery", &uihiderecovery, pen_UNIFACRecovery, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Residue purity", &vars.uihideliquidpurities, vars.pen_UNIFACxWt, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Vapour purity", &vars.uihidevapourpurity, vars.pen_UNIFACyWt, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Recovery", &vars.uihiderecovery, vars.pen_UNIFACRecovery, &colorPosL, &colorPosR, &textPos );
 
 			FLOAT advance = 110.f + DefLGap;
 
@@ -851,44 +869,44 @@ static VOID Paint( ) {
 			colorPosR.X += advance;
 			textPos.X += advance;
 
-			DrawLegendItem( L"Distillate purity", &uihideliquidpurities, pen_UNIFACDistillateWt, &colorPosL, &colorPosR, &textPos );
-			DrawLegendItem( L"Head temperature", &uihidevapourpurity, pen_UNIFACT, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Distillate purity", &vars.uihideliquidpurities, vars.pen_UNIFACDistillateWt, &colorPosL, &colorPosR, &textPos );
+			DrawLegendItem( L"Head temperature", &vars.uihidevapourpurity, vars.pen_UNIFACT, &colorPosL, &colorPosR, &textPos );
 		}
 	}
 
 	/*
 		List all components
 	*/
-	if( SendMessage( uihidecomponents.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
+	if( SendMessage( vars.uihidecomponents.hwnd, BM_GETCHECK, 0, 0 ) != BST_CHECKED )
 	{
 		PointF		namePoint( informationPoint.X, informationPoint.Y );
-		PointF		weightPoint( uiweight.x, namePoint.Y );
+		PointF		weightPoint( vars.uiweight.x, namePoint.Y );
 		PointF		bpPoint( weightPoint.X - DefLGap, weightPoint.Y );		// (right alligned)
-		PointF		missingInteractionPoint( uibalance.x, bpPoint.Y );
+		PointF		missingInteractionPoint( vars.uibalance.x, bpPoint.Y );
 
 		IndexedComponent* indexed;
 		INT weightSum, numDraw;
 
-		count = ListSize( &Indexed );
+		count = ListSize( &gSim.Indexed );
 		weightSum = 0;
 		numDraw = 0;
 
 		// for computing b.p.
 		FLOAT P, lnP;
-		P	= ReqSimP;
+		P	= gSim.ReqSimP;
 		lnP = LnPNotComputed;
 
 		// for calculating balance value
 		for( i=0; i<count; ++i ) {
-			indexed = ListPtr( IndexedComponent, &Indexed,i );
-			if( i==BalanceComponent ) {
+			indexed = ListPtr( IndexedComponent, &gSim.Indexed,i );
+			if( i==gSim.ReqBalanceComponent ) {
 				UNIFAC_CacheComponentBP( indexed, indexed->uit_bp, P, &lnP, InDegC );
 				++numDraw;		// even at 0%, we draw the balance
 				continue;
 			}
 
 			// again, the COI is always drawn, even at 0%
-			if( indexed->input_weight > 0 || i==ReqCOI ) {
+			if( indexed->input_weight > 0 || i==gSim.ReqCOI ) {
 				UNIFAC_CacheComponentBP( indexed, indexed->uit_bp, P, &lnP, InDegC );
 				weightSum = weightSum + indexed->input_weight;
 				++numDraw;
@@ -903,73 +921,73 @@ static VOID Paint( ) {
 			RectF boundingBox;
 			CONST RectF layoutRect(0.f, 0.f, 0.f, 0.f);
 
-			componentHeight = segoe_8->GetHeight( graphics );
-			balanceHeight	= segoe_8_bold->GetHeight( graphics );
+			componentHeight = vars.segoe_8->GetHeight( vars.graphics );
+			balanceHeight	= vars.segoe_8_bold->GetHeight( vars.graphics );
 
 			// draw the background
 			{
-				INT numBalance		= ( BalanceComponent >= 0 && BalanceComponent < count ) ? 1 : 0;
+				INT numBalance		= ( gSim.ReqBalanceComponent >= 0 && gSim.ReqBalanceComponent < count ) ? 1 : 0;
 				INT numComponent	= numDraw - numBalance;
 
-				RectF bgRect( namePoint.X, namePoint.Y, uiweight.x + uiweight.w - namePoint.X, 
+				RectF bgRect( namePoint.X, namePoint.Y, vars.uiweight.x + vars.uiweight.w - namePoint.X, 
 					componentHeight * numComponent + balanceHeight * numBalance + DefSGap * ( numDraw - 1 ) );
 
-				graphics->FillRectangle( brush_componentListBg, bgRect );
-				graphics->DrawRectangle( pen_denomLineBold, bgRect );
+				vars.graphics->FillRectangle( vars.brush_componentListBg, bgRect );
+				vars.graphics->DrawRectangle( vars.pen_denomLineBold, bgRect );
 			}
 
 			for( i=0; i<count; ++i ) {
-				indexed = ListPtr( IndexedComponent, &Indexed,i );
+				indexed = ListPtr( IndexedComponent, &gSim.Indexed,i );
 
 				// balance and COI always draw
-				if( i==BalanceComponent ) {
+				if( i==gSim.ReqBalanceComponent ) {
 					curweight = ( weightSum < 100 ) ? ( 100 - weightSum ) : 0;
 				}
 				else {
 					curweight = indexed->input_weight;
 
-					if( (curweight <= 0) && (i != ReqCOI) ) 
+					if( (curweight <= 0) && (i != gSim.ReqCOI) ) 
 						continue;
 				}
 
 				// COI is blue
-				if( i==ReqCOI ) {
-					pbrush = ( i==rawSelectedCOI ) ? brush_COIIsSelectedText : brush_COIIsMVCText;
-					pfont  = segoe_8_bold;
+				if( i==gSim.ReqCOI ) {
+					pbrush = ( i==vars.rawSelectedCOI ) ? vars.brush_COIIsSelectedText : vars.brush_COIIsMVCText;
+					pfont  = vars.segoe_8_bold;
 					addHeight = DefSGap + balanceHeight;
 				}
 				else {
-					pbrush = brush_componentText;
-					pfont  = segoe_8;
+					pbrush = vars.brush_componentText;
+					pfont  = vars.segoe_8;
 					addHeight = DefSGap + componentHeight;
 				}
 
 				// draw column of names, pure boiling points, and weights
-				graphics->DrawString( indexed->name, -1, pfont, namePoint, pbrush );
+				vars.graphics->DrawString( indexed->name.str, (indexed->name.allocSize-1) / sizeof( WCHAR ), pfont, namePoint, pbrush );
 
 				swprintf_s( buffer, ARRAYSIZE( buffer ), L"%d °C", ( ( INT ) roundf( indexed->uit_bp->bpDegC_Or_K ) ) );
 
 				INT len = wcslen( buffer );
-				graphics->MeasureString( buffer, len, pfont, layoutRect, &boundingBox );
+				vars.graphics->MeasureString( buffer, len, pfont, layoutRect, &boundingBox );
 
 				PointF tmpBpPoint = bpPoint;
 				tmpBpPoint.X -= boundingBox.Width;
 
-				graphics->DrawString( buffer, -1, pfont, tmpBpPoint, pbrush );
+				vars.graphics->DrawString( buffer, -1, pfont, tmpBpPoint, pbrush );
 
 				swprintf_s( buffer, ARRAYSIZE( buffer ), L"%d%%", curweight );
-				graphics->DrawString( buffer, -1, pfont, weightPoint, pbrush );
+				vars.graphics->DrawString( buffer, -1, pfont, weightPoint, pbrush );
 
-				if( i==BalanceComponent ) {
+				if( i==gSim.ReqBalanceComponent ) {
 					LPCWSTR BAL = L"BAL";
 					len = wcslen( BAL );
 
-					graphics->MeasureString( BAL, len, segoe_8_bold, layoutRect, &boundingBox );
+					vars.graphics->MeasureString( BAL, len, vars.segoe_8_bold, layoutRect, &boundingBox );
 
-					PointF tmpCOIPoint( uiweight.x + uiweight.w, weightPoint.Y );
+					PointF tmpCOIPoint( vars.uiweight.x + vars.uiweight.w, weightPoint.Y );
 					tmpCOIPoint.X -= boundingBox.Width;
 
-					graphics->DrawString( BAL, len, segoe_8_bold, tmpCOIPoint, pbrush );
+					vars.graphics->DrawString( BAL, len, vars.segoe_8_bold, tmpCOIPoint, pbrush );
 				}
 
 				// leave seperate for now
@@ -978,25 +996,25 @@ static VOID Paint( ) {
 				weightPoint.Y += addHeight;
 			}
 
-			if( numMissingInteractions > 0 ) {
+			if( vars.numMissingInteractions > 0 ) {
 				LPCWSTR warning = L"WARNING: missing main group interactions";
 				INT len = wcslen( warning );
 
-				graphics->DrawString( warning, len, segoe_8_bold, missingInteractionPoint, brush_warningText );
+				vars.graphics->DrawString( warning, len, vars.segoe_8_bold, missingInteractionPoint, vars.brush_warningText );
 				missingInteractionPoint.Y += DefSGap + balanceHeight;
 
-				for( i=0; i<numMissingInteractions; ++i ) {
-					MissingInteraction* mi = missingInteractions + i;
+				for( i=0; i<vars.numMissingInteractions; ++i ) {
+					MissingInteraction* mi = vars.missingInteractions + i;
 					
-					swprintf_s( buffer, ARRAYSIZE( buffer ), L"[%d with %d]", mi->mg1, mi->mg2 );
-					graphics->DrawString( buffer, -1, segoe_8, missingInteractionPoint, brush_warningText );
+					swprintf_s( buffer, ARRAYSIZE( buffer ), L"[%s %d with %s %d]", mi->sg1->str, mi->mg1, mi->sg2->str, mi->mg2 );
+					vars.graphics->DrawString( buffer, -1, vars.segoe_8, missingInteractionPoint, vars.brush_warningText );
 					missingInteractionPoint.Y += DefSGap + componentHeight;
 				}
 
 				// indicate if we ran out of interactions to show
-				if( numMissingInteractions > MAX_MISSING_INTERACTIONS ) {
-					swprintf_s( buffer, ARRAYSIZE( buffer ), L"... %d omitted", numMissingInteractions - MAX_MISSING_INTERACTIONS );
-					graphics->DrawString( buffer, -1, segoe_8_bold, missingInteractionPoint, brush_warningText );
+				if( vars.numMissingInteractions > MAX_MISSING_INTERACTIONS ) {
+					swprintf_s( buffer, ARRAYSIZE( buffer ), L"... %d omitted", vars.numMissingInteractions - MAX_MISSING_INTERACTIONS );
+					vars.graphics->DrawString( buffer, -1, vars.segoe_8_bold, missingInteractionPoint, vars.brush_warningText );
 				}
 			}
 		}
@@ -1022,11 +1040,15 @@ UINT GraphIDToRenderSlot( LineID id ) {
 	case IDEAL_SIM_COI_DSTLWT:	return 8;
 	case UNIFAC_SIM_COI_DSTLWT:	return 9;
 
-	case IDEAL_VLE_T_X:			return 0;
-	case UNIFAC_VLE_T_X:		return 1;
+	case IDEAL_VLE_T_Xa:		return 0;
+	case IDEAL_VLE_T_Xb:		return 1;
+	case UNIFAC_VLE_T_Xa:		return 2;
+	case UNIFAC_VLE_T_Xb:		return 3;
 
-	case IDEAL_VLE_T_Y:			return 2;
-	case UNIFAC_VLE_T_Y:		return 3;
+	case IDEAL_VLE_T_Ya:		return 4;
+	case IDEAL_VLE_T_Yb:		return 5;
+	case UNIFAC_VLE_T_Ya:		return 6;
+	case UNIFAC_VLE_T_Yb:		return 7;
 
 	default:
 		break;
@@ -1049,8 +1071,9 @@ LRESULT CALLBACK UI_WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
 		// this gets rid of the grey background
 		// surely must be a better solution?
-		if( control == uihidecomponents.hwnd || control == uihideunifac.hwnd || control == uihideideal.hwnd ||
-			control == uihideliquidpurities.hwnd || control == uihidevapourpurity.hwnd || control == uihiderecovery.hwnd ) 
+		if( control == vars.uihidecomponents.hwnd		|| control == vars.uihideunifac.hwnd		|| control == vars.uihideideal.hwnd ||
+			control == vars.uihideliquidpurities.hwnd	|| control == vars.uihidevapourpurity.hwnd	|| control == vars.uihiderecovery.hwnd ||
+			control == vars.uivlle.hwnd					|| control == vars.uidryorganics.hwnd		|| control == vars.uipurewater.hwnd ) 
 		{
 			HDC hdcStatic = (HDC)wParam;
 			SetBkMode( hdcStatic, TRANSPARENT );	// ??
@@ -1066,34 +1089,34 @@ LRESULT CALLBACK UI_WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
 		hdc = BeginPaint(hWnd, &ps);
 
-		if( offscreen ) {
-			Graphics _graphics( offscreen );
-			graphics = &_graphics;
+		if( vars.offscreen ) {
+			Graphics _graphics( vars.offscreen );
+			vars.graphics = &_graphics;
 
 			Paint( );
 
 			Graphics _flush( hdc );
-			_flush.DrawImage( offscreen, 0, 0 );
+			_flush.DrawImage( vars.offscreen, 0, 0 );
 		}
 
 		EndPaint(hWnd, &ps);
 	}	return 0;
 
 	case WM_DESTROY:
-		if( hSimulationThread != NULL ) {
-			AcquireSRWLockExclusive( &ReqSimulationLock );
+		if( gSim.hSimulationThread != NULL ) {
+			AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
 			{
-				ReqSimulation = SIMULATION_PENDING_SHUTDOWN;
+				gSim.ReqSimulation = SIMULATION_PENDING_SHUTDOWN;
 			}
-			ReleaseSRWLockExclusive( &ReqSimulationLock );
-
+			ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
+			
 			// 
-			SetEvent( hSimulationEvent );
-			WaitForSingleObject( hSimulationThread, INFINITE );
-			CloseHandle( hSimulationThread );
-			CloseHandle( hSimulationEvent );
-			hSimulationEvent  = NULL;
-			hSimulationThread = NULL;
+			SetEvent( gSim.hSimulationEvent );
+			WaitForSingleObject( gSim.hSimulationThread, INFINITE );
+			CloseHandle( gSim.hSimulationThread );
+			CloseHandle( gSim.hSimulationEvent );
+			gSim.hSimulationEvent  = NULL;
+			gSim.hSimulationThread = NULL;
 		}
 
 		PostQuitMessage(0);
@@ -1103,283 +1126,323 @@ LRESULT CALLBACK UI_WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 	{
 		MINMAXINFO* mmi = (MINMAXINFO*)lParam;
 
-		mmi->ptMinTrackSize.x = 1300;
+		mmi->ptMinTrackSize.x = 1430;
 		mmi->ptMinTrackSize.y = 580;
 	}	return 0;
 
 	case WM_SIZE:
-		windowSize.Width	= LOWORD(lParam);
-		windowSize.Height	= HIWORD(lParam);
+		vars.windowSize.Width	= LOWORD(lParam);
+		vars.windowSize.Height	= HIWORD(lParam);
 
-		delete offscreen;
-		offscreen = new Bitmap( windowSize.Width, windowSize.Height );
+		delete vars.offscreen;
+		vars.offscreen = new Bitmap( vars.windowSize.Width, vars.windowSize.Height );
 		break;
 
 	case WM_COMMAND:
 	{
-		if( blockEditMessage )
+		if( vars.blockEditMessage )
 			break;
 
-		if( LOWORD( wParam ) == uiweight.message_id ) {
+		if( LOWORD( wParam ) == vars.uiweight.message_id ) {
 			if( HIWORD( wParam ) == EN_CHANGE ) {
 				UI_QueuePaint( );
 
 				TCHAR buffer[ 16 ];
-				GetWindowText( uiweight.hwnd, buffer, 16 );
+				GetWindowText( vars.uiweight.hwnd, buffer, 16 );
 
 				if( buffer[ 0 ] == '\0' )
 					break;
 
 				BOOL translated;
-				INT value = ( INT ) GetDlgItemInt( hWnd, uiweight.message_id, &translated, FALSE );
+				INT value = ( INT ) GetDlgItemInt( hWnd, vars.uiweight.message_id, &translated, FALSE );
 
 				if( translated ) {
 					if( value < 0 || value > 100 ) {
-						value = uiweight.custom_data;
+						value = vars.uiweight.custom_data;
 						_stprintf_s( buffer, TEXT( "%d" ), value );
 
 						// this doesn't get added to the message queue
-						blockEditMessage = TRUE;
-						SetWindowText( uiweight.hwnd, buffer );
+						vars.blockEditMessage = TRUE;
+						SetWindowText( vars.uiweight.hwnd, buffer );
 
 						// move pointer to end so it doesn't jump around
 						UINT len = _tcslen( buffer );
-						SendMessage( uiweight.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
-						blockEditMessage = FALSE;
+						SendMessage( vars.uiweight.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
+						vars.blockEditMessage = FALSE;
 					}
 
-					INT i = ( INT ) SendMessage( uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
-					if( i >= 0 && ((UINT)i) < ListSize( &Indexed ) ) {
-						IndexedComponent* indexed	= ListPtr( IndexedComponent, &Indexed, i );
+					INT i = ( INT ) SendMessage( vars.uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
+					if( i >= 0 && ((UINT)i) < ListSize( &gSim.Indexed ) ) {
+						IndexedComponent* indexed	= ListPtr( IndexedComponent, &gSim.Indexed, i );
 						BOOL changed = indexed->input_weight != value;
 
 						if( changed ) {
-							AcquireSRWLockExclusive( &ReqSimulationLock );
+							RequestedComputation reqcompute = CalcNextReqCompute( );
+							AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
 
 							indexed->input_weight  = value;
-							UNIFAC_UpdateReqCOI( );
-							ReqCompute = CalcNextReqCompute( );		// flush
+							UNIFAC_UpdateReqCOILocked( vars.rawSelectedCOI );
+							gSim.ReqCompute = reqcompute;		// flush
 
 							// request re-computation
-							++ReqSimulation;
-							ReleaseSRWLockExclusive( &ReqSimulationLock );
-						}
+							++gSim.ReqSimulation;
+							ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
+						
+							if( gSim.hSimulationEvent )
+								SetEvent( gSim.hSimulationEvent );
 
-						if( changed && hSimulationEvent )
-							SetEvent( hSimulationEvent );
+							BOOL hasOrganics, hasWater;
+							UNIFAC_CanUseVLLEOptions( &hasOrganics, &hasWater );
+
+							EnableWindow( vars.uidryorganics.hwnd, hasOrganics && hasWater );
+							EnableWindow( vars.uipurewater.hwnd, hasOrganics && hasWater );
+						}
 					}
 
-					uiweight.custom_data = value;
+					vars.uiweight.custom_data = value;
 				}
 			}
 		}
-		else if( LOWORD( wParam ) == uicomponent.message_id ) {
+		else if( LOWORD( wParam ) == vars.uicomponent.message_id ) {
 			if ( HIWORD(wParam) == CBN_SELCHANGE ) {
 
-				INT i = ( INT ) SendMessage( uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
-				if( i >= 0 && i < ListSize( &Indexed ) ) {
-					IndexedComponent* indexed	= ListPtr( IndexedComponent, &Indexed, i );
-					blockEditMessage = TRUE;
+				INT i = ( INT ) SendMessage( vars.uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
+				if( i >= 0 && i < ListSize( &gSim.Indexed ) ) {
+					IndexedComponent* indexed	= ListPtr( IndexedComponent, &gSim.Indexed, i );
+					vars.blockEditMessage = TRUE;
 
 					TCHAR buffer[ 16 ];
 					_stprintf_s( buffer, TEXT( "%d" ), indexed->input_weight );
-					SetWindowText( uiweight.hwnd, buffer );
+					SetWindowText( vars.uiweight.hwnd, buffer );
 
 					// also set this, since we aren't calling the message
-					uiweight.custom_data = indexed->input_weight;
-					EnableWindow( uiweight.hwnd, ( i != BalanceComponent ) );
-					EnableWindow( uiweightspin.hwnd, ( i != BalanceComponent )  );
-					blockEditMessage = FALSE;
+					vars.uiweight.custom_data = indexed->input_weight;
+					EnableWindow( vars.uiweight.hwnd, ( i != gSim.ReqBalanceComponent ) );
+					EnableWindow( vars.uiweightspin.hwnd, ( i != gSim.ReqBalanceComponent )  );
+					vars.blockEditMessage = FALSE;
 				}
 			}
 		}
-		else if( LOWORD( wParam ) == uiweightspin.message_id ) {
+		else if( LOWORD( wParam ) == vars.uiweightspin.message_id ) {
 			
 		}
-		else if( LOWORD( wParam ) == uibalance.message_id ) {
+		else if( LOWORD( wParam ) == vars.uibalance.message_id ) {
 			if( HIWORD( wParam ) == BN_CLICKED ) {
 
 				// mark the component as the balance one
-				INT i = ( INT ) SendMessage( uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
-				if( i >= 0 && i < ListSize( &Indexed ) ) {
-					AcquireSRWLockExclusive( &ReqSimulationLock );
-					if(  BalanceComponent != i ) 
-						 BalanceComponent = i;
-					else BalanceComponent = -1;		// toggle off
+				INT i = ( INT ) SendMessage( vars.uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
+				if( i >= 0 && i < ListSize( &gSim.Indexed ) ) {
+					RequestedComputation reqcompute = CalcNextReqCompute( );
+					AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
+					if(  gSim.ReqBalanceComponent != i ) 
+						 gSim.ReqBalanceComponent = i;
+					else gSim.ReqBalanceComponent = -1;		// toggle off
 
-					UNIFAC_UpdateReqCOI( );
-					ReqCompute = CalcNextReqCompute( );		// flush
+					UNIFAC_UpdateReqCOILocked( vars.rawSelectedCOI );
+					gSim.ReqCompute = reqcompute;			// flush
 
-					++ReqSimulation;
-					ReleaseSRWLockExclusive( &ReqSimulationLock );
+					++gSim.ReqSimulation;
+					ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
 
-					if( hSimulationEvent )
-						SetEvent( hSimulationEvent );
+					if( gSim.hSimulationEvent )
+						SetEvent( gSim.hSimulationEvent );
 
 					// mark this not relevant
-					EnableWindow( uiweight.hwnd, !( BalanceComponent == i ) );
-					EnableWindow( uiweightspin.hwnd, !( BalanceComponent == i ) );
+					EnableWindow( vars.uiweight.hwnd, !( gSim.ReqBalanceComponent == i ) );
+					EnableWindow( vars.uiweightspin.hwnd, !( gSim.ReqBalanceComponent == i ) );
+
+				#if REDUNDANT_PRINTS
 					UI_QueuePaint( );
+				#endif
 				}
 			}
 		}
-		else if( LOWORD( wParam ) == uicoi.message_id ) {
+		else if( LOWORD( wParam ) == vars.uicoi.message_id ) {
 			if( HIWORD( wParam ) == BN_CLICKED ) {
 
 				// mark the component as the COI
-				INT i = ( INT ) SendMessage( uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
-				if( i >= 0 && i < ListSize( &Indexed ) ) {
-					AcquireSRWLockExclusive( &ReqSimulationLock );
-					if( rawSelectedCOI != i ) 
-						rawSelectedCOI = i;
-					else rawSelectedCOI = -1;		// toggle off (default to MVC)
+				INT i = ( INT ) SendMessage( vars.uicomponent.hwnd, CB_GETCURSEL, 0, 0 );
+				if( i >= 0 && i < ListSize( &gSim.Indexed ) ) {
+					RequestedComputation reqcompute = CalcNextReqCompute( );
+					AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
+					if( vars.rawSelectedCOI != i ) 
+						vars.rawSelectedCOI = i;
+					else vars.rawSelectedCOI = -1;		// toggle off (default to MVC)
 
-					UNIFAC_UpdateReqCOI( );
-					ReqCompute = CalcNextReqCompute( );		// flush
+					UNIFAC_UpdateReqCOILocked( vars.rawSelectedCOI );
+					gSim.ReqCompute = reqcompute;		// flush
 
-					++ReqSimulation;				// even though simulation didn't change, have to recompute everything
-					ReleaseSRWLockExclusive( &ReqSimulationLock );
+					++gSim.ReqSimulation;				// even though simulation didn't change, have to recompute everything
+					ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
 
-					if( hSimulationEvent )
-						SetEvent( hSimulationEvent );
+					if( gSim.hSimulationEvent )
+						SetEvent( gSim.hSimulationEvent );
 
+				#if REDUNDANT_PRINTS
 					UI_QueuePaint( );
+				#endif
 				}
 			}
 		}
-		else if( LOWORD( wParam ) == uipressure.message_id ) {
+		else if( LOWORD( wParam ) == vars.uipressure.message_id ) {
 			if( HIWORD( wParam ) == EN_CHANGE ) {
 				TCHAR buffer[ 16 ];
-				GetWindowText( uipressure.hwnd, buffer, 16 );
+				GetWindowText( vars.uipressure.hwnd, buffer, 16 );
 
 				if( buffer[ 0 ] == '\0' )
 					break;
 
 				BOOL translated;
-				INT value = GetDlgItemInt( hWnd, uipressure.message_id, &translated, FALSE );
+				INT value = GetDlgItemInt( hWnd, vars.uipressure.message_id, &translated, FALSE );
 
 				if( translated ) {
 					if( value < 1 || value > 300 ) {
-						value = uipressure.custom_data;
+						value = vars.uipressure.custom_data;
 						_stprintf_s( buffer, TEXT( "%d" ), value );
 
 						// this doesn't get added to the message queue
-						blockEditMessage = TRUE;
-						SetWindowText( uipressure.hwnd, buffer );
+						vars.blockEditMessage = TRUE;
+						SetWindowText( vars.uipressure.hwnd, buffer );
 
 						// move pointer to end so it doesn't jump around
 						UINT len = _tcslen( buffer );
-						SendMessage( uipressure.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
-						blockEditMessage = FALSE;
+						SendMessage( vars.uipressure.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
+						vars.blockEditMessage = FALSE;
 					}
 
-					if( value != uipressure.custom_data ) {
-						AcquireSRWLockExclusive( &ReqSimulationLock );
+					if( value != vars.uipressure.custom_data ) {
+						RequestedComputation reqcompute = CalcNextReqCompute( );
+						AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
 						{
-							UNIFAC_UpdateReqCOI( );		// pretty unlikely, but volatility can flip so better re-check
-							ReqCompute = CalcNextReqCompute( );		// flush
-							ReqSimP = value;
+							UNIFAC_UpdateReqCOILocked( vars.rawSelectedCOI );		// pretty unlikely, but volatility can flip so better re-check
+							gSim.ReqCompute = reqcompute;					// flush
+							gSim.ReqSimP = value;
 
 							// request re-computation
-							++ReqSimulation;
+							++gSim.ReqSimulation;
 						}
-						ReleaseSRWLockExclusive( &ReqSimulationLock );
+						ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
 
-						if( hSimulationEvent )
-							SetEvent( hSimulationEvent );
+						if( gSim.hSimulationEvent )
+							SetEvent( gSim.hSimulationEvent );
 					}
 
-					uipressure.custom_data = value;
+					vars.uipressure.custom_data = value;
 				}
 
 				UI_QueuePaint( );
 			}
 		}
-		else if( LOWORD( wParam ) == uiplates.message_id ) {
+		else if( LOWORD( wParam ) == vars.uiplates.message_id ) {
 			if( HIWORD( wParam ) == EN_CHANGE ) {
 				TCHAR buffer[ 16 ];
-				GetWindowText( uiplates.hwnd, buffer, 16 );
+				GetWindowText( vars.uiplates.hwnd, buffer, 16 );
 
 				if( buffer[ 0 ] == '\0' )
 					break;
 
 				BOOL translated;
-				INT value = GetDlgItemInt( hWnd, uiplates.message_id, &translated, FALSE );
+				INT value = GetDlgItemInt( hWnd, vars.uiplates.message_id, &translated, FALSE );
 
 				if( translated ) {
 					if( value < 0 || value > 10 ) {
-						value = uiplates.custom_data;
+						value = vars.uiplates.custom_data;
 						_stprintf_s( buffer, TEXT( "%d" ), value );
 
 						// this doesn't get added to the message queue
-						blockEditMessage = TRUE;
-						SetWindowText( uiplates.hwnd, buffer );
+						vars.blockEditMessage = TRUE;
+						SetWindowText( vars.uiplates.hwnd, buffer );
 
 						// move pointer to end so it doesn't jump around
 						UINT len = _tcslen( buffer );
-						SendMessage( uiplates.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
-						blockEditMessage = FALSE;
+						SendMessage( vars.uiplates.hwnd, EM_SETSEL, ( WPARAM )len, ( LPARAM )len );
+						vars.blockEditMessage = FALSE;
 					}
 
-					if( value != uiplates.custom_data ) {
-						AcquireSRWLockExclusive( &ReqSimulationLock );
+					if( value != vars.uiplates.custom_data ) {
+						RequestedComputation reqcompute = CalcNextReqCompute( );
+						AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
 						{
-							ReqCompute = CalcNextReqCompute( );		// flush
-							ReqPlates = 1 + value;					// the UI element is extra plates, so it starts at zero
+							gSim.ReqCompute = reqcompute;				// flush
+							gSim.ReqPlates = 1 + value;					// the UI element is extra plates, so it starts at zero
 
 							// request re-computation
-							++ReqSimulation;
+							++gSim.ReqSimulation;
 						}
-						ReleaseSRWLockExclusive( &ReqSimulationLock );
+						ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
 
-						if( hSimulationEvent )
-							SetEvent( hSimulationEvent );
+						if( gSim.hSimulationEvent )
+							SetEvent( gSim.hSimulationEvent );
 					}
 
-					uiplates.custom_data = value;
+					vars.uiplates.custom_data = value;
 				}
 
 				UI_QueuePaint( );
 			}
 		}
-		else if( LOWORD( wParam ) == uipressurespin.message_id ) {
+		else if( LOWORD( wParam ) == vars.uipressurespin.message_id ) {
 		}
-		else if( LOWORD( wParam ) == uitoggleview.message_id || LOWORD( wParam ) == uihideunifac.message_id || LOWORD( wParam ) == uihideideal.message_id ) {
+		else if( LOWORD( wParam ) == vars.uitoggleview.message_id || LOWORD( wParam ) == vars.uihideunifac.message_id || LOWORD( wParam ) == vars.uihideideal.message_id ) {
 			if( HIWORD( wParam ) == BN_CLICKED ) {
 
-				if( LOWORD( wParam ) == uitoggleview.message_id ) {
-					drawVLE = !drawVLE;
+				if( LOWORD( wParam ) == vars.uitoggleview.message_id ) {
+					vars.drawVLE = !vars.drawVLE;
 
-					EnableWindow( uihideliquidpurities.hwnd, !drawVLE );
-					EnableWindow( uihidevapourpurity.hwnd, !drawVLE );
-					EnableWindow( uihiderecovery.hwnd, !drawVLE );
+					EnableWindow( vars.uihideliquidpurities.hwnd, !vars.drawVLE );
+					EnableWindow( vars.uihidevapourpurity.hwnd, !vars.drawVLE );
+					EnableWindow( vars.uihiderecovery.hwnd, !vars.drawVLE );
 				}
 
 				RequestedComputation nextReq = CalcNextReqCompute( );
-				if( ( nextReq & ReqCompute ) != nextReq ) {
+				if( ( nextReq & gSim.ReqCompute ) != nextReq ) {
 					
 					// if we didn't already ask for this, wake the thread
-					AcquireSRWLockExclusive( &ReqSimulationLock );
+					AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
 					{
 						// accumulate this, so we remember what we asked for 
 						// and don't have to wake the thread for no reason
 						// (even if we didn't do this, we wouldn't recompute because the simulator remembers what it computed)
-						ReqCompute = ( RequestedComputation ) ( ReqCompute | nextReq );
+						gSim.ReqCompute = ( RequestedComputation ) ( gSim.ReqCompute | nextReq );
 					}
-					ReleaseSRWLockExclusive( &ReqSimulationLock );
+					ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
 
-					if( hSimulationEvent )
-						SetEvent( hSimulationEvent );
+					if( gSim.hSimulationEvent )
+						SetEvent( gSim.hSimulationEvent );
 				}
 
 				UI_QueuePaint( );
 			}
 		}
-		else if( LOWORD( wParam ) == uihidecomponents.message_id || LOWORD( wParam ) == uihideliquidpurities.message_id || 
-			LOWORD( wParam ) == uihidevapourpurity.message_id || LOWORD( wParam ) == uihiderecovery.message_id ) 
+		else if( LOWORD( wParam ) == vars.uihidecomponents.message_id || LOWORD( wParam ) == vars.uihideliquidpurities.message_id || 
+			LOWORD( wParam ) == vars.uihidevapourpurity.message_id || LOWORD( wParam ) == vars.uihiderecovery.message_id ) 
 		{
 			if( HIWORD( wParam ) == BN_CLICKED ) {
 				UI_QueuePaint( );
+			}
+		}
+		else if( LOWORD( wParam ) == vars.uivlle.message_id || LOWORD( wParam ) == vars.uidryorganics.message_id || LOWORD( wParam ) == vars.uipurewater.message_id ) 
+		{
+			if( HIWORD( wParam ) == BN_CLICKED ) {
+				BOOL VLLE			= SendMessage( vars.uivlle.hwnd, BM_GETCHECK, 0, 0 )		== BST_CHECKED;
+				BOOL dryOrganics	= SendMessage( vars.uidryorganics.hwnd, BM_GETCHECK, 0, 0 ) == BST_CHECKED;
+				BOOL pureWater		= SendMessage( vars.uipurewater.hwnd, BM_GETCHECK, 0, 0 )	== BST_CHECKED;
+
+				RequestedComputation reqcompute = CalcNextReqCompute( );
+				AcquireSRWLockExclusive( &gSim.ReqSimulationLock );
+				{
+					gSim.ReqCompute = reqcompute;				// flush
+					gSim.ReqVLLE	= VLLE;
+					gSim.ReqDryOrganics = dryOrganics;
+					gSim.ReqPureWater = pureWater;
+
+					// request re-computation
+					++gSim.ReqSimulation;
+				}
+				ReleaseSRWLockExclusive( &gSim.ReqSimulationLock );
+
+				if( gSim.hSimulationEvent )
+					SetEvent( gSim.hSimulationEvent );
 			}
 		}
 	}
@@ -1394,225 +1457,245 @@ LRESULT CALLBACK UI_WndProc( HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
 VOID UI_Entry( ) {
 
-	ListConstruct( &Distillation.lines, sizeof( GraphLine* ) );
-	ListConstruct( &VLE.lines, sizeof( GraphLine* ) );
-	ListConstruct( &pathPointList, sizeof( PointF ) );
-	ListConstruct( &pathRenderData, sizeof( LineRenderData ) );
-	ListConstruct( &GDIResources, sizeof( GdiplusBase* ) );
+	ListConstruct( &gUI.Distillation.lines, sizeof( GraphLine* ) );
+	ListConstruct( &gUI.VLE.lines, sizeof( GraphLine* ) );
+	ListConstruct( &vars.pathPointList, sizeof( PointF ) );
+	ListConstruct( &vars.pathRenderData, sizeof( LineRenderData ) );
+	ListConstruct( &vars.GDIResources, sizeof( GdiplusBase* ) );
 
-	InitGraphBounds( &Distillation.x,		L"Distilled weight%",	0.f, 100.f );
-	InitGraphBounds( &Distillation.y,		L"T °C",				0.f, 150.f );
-	InitGraphBounds( &Distillation.altY,	L"Weight%",				0.f, 100.f );
+	InitGraphBounds( &gUI.Distillation.x,		L"Distilled weight%",	0.f, 100.f );
+	InitGraphBounds( &gUI.Distillation.y,		L"T °C",				0.f, 150.f );
+	InitGraphBounds( &gUI.Distillation.altY,	L"Weight%",				0.f, 100.f );
 
-	InitGraphBounds( &VLE.x,				L"Liquid/vapour mol%",	0.f, 100.f );
-	InitGraphBounds( &VLE.y,				L"T °C",				0.f, 150.f );
-	InitGraphBounds( &VLE.altY,				NULL,					0.f, 0.f );		// disabled
+	InitGraphBounds( &gUI.VLE.x,				L"Liquid/vapour mol%",	0.f, 100.f );
+	InitGraphBounds( &gUI.VLE.y,				L"T °C",				0.f, 150.f );
+	InitGraphBounds( &gUI.VLE.altY,				NULL,					0.f, 0.f );		// disabled
 
-	Distillation.rnumMissing = 0;
-	VLE.rnumMissing = 0;
+	gUI.Distillation.rnumMissing = 0;
+	gUI.VLE.rnumMissing = 0;
 
-	offscreen			= NULL;
-	ff_segoe			= NULL;
-	segoe_8				= NULL;
-	segoe_8_bold		= NULL;
-	segoe_dh			= NULL;
-	segoe_dh_bold		= NULL;
-	numUIElements		= 0;
-	blockEditMessage	= TRUE;		// remain blocked until all controls setup
-	drawVLE				= FALSE;
-	rawSelectedCOI		= -1;		// default to MVC
+	vars.offscreen			= NULL;
+	vars.ff_segoe			= NULL;
+	vars.segoe_8			= NULL;
+	vars.segoe_8_bold		= NULL;
+	vars.segoe_dh			= NULL;
+	vars.segoe_dh_bold		= NULL;
+	vars.numUIElements		= 0;
+	vars.blockEditMessage	= TRUE;		// remain blocked until all controls setup
+	vars.drawVLE			= FALSE;
+	vars.rawSelectedCOI		= -1;		// default to MVC
 
 	// non-critical variables left uninitialised, will be computed once we setup the UI or hit paint
 }
 
 BOOL UI_Create( ) {
-	pErrorMsg = TEXT( "UI error" );
+	gMain.pErrorMsg = TEXT( "UI error" );
 
 	LOGFONT logfont;
-	hDefaultFont	= (HFONT) GetStockObject(DEFAULT_GUI_FONT);
+	vars.hDefaultFont	= (HFONT) GetStockObject(DEFAULT_GUI_FONT);
 
-	InitializeSRWLock( &Distillation.lock );
-	InitializeSRWLock( &VLE.lock );
+	InitializeSRWLock( &gUI.Distillation.lock );
+	InitializeSRWLock( &gUI.VLE.lock );
 
 	// the lines have a fixed position in the list so overlaying is always consistent
-	ListReserve( &Distillation.lines, LINE_DISTILLATION_COUNT, LIST_PRIORITY_BACK, FALSE );
-	Distillation.lines.size = LINE_DISTILLATION_COUNT;
+	ListReserve( &gUI.Distillation.lines, LINE_DISTILLATION_COUNT, LIST_PRIORITY_BACK, FALSE );
+	gUI.Distillation.lines.size = LINE_DISTILLATION_COUNT;
 
-	ListReserve( &VLE.lines, LINE_VLE_COUNT, LIST_PRIORITY_BACK, FALSE );
-	VLE.lines.size = LINE_VLE_COUNT;
+	ListReserve( &gUI.VLE.lines, LINE_VLE_COUNT, LIST_PRIORITY_BACK, FALSE );
+	gUI.VLE.lines.size = LINE_VLE_COUNT;
 
 	// mark empty
-	memset( Distillation.lines.memory, 0, Distillation.lines.type * Distillation.lines.size );
-	memset( VLE.lines.memory, 0, VLE.lines.type * VLE.lines.size );
+	memset( gUI.Distillation.lines.memory, 0, gUI.Distillation.lines.type * gUI.Distillation.lines.size );
+	memset( gUI.VLE.lines.memory, 0, gUI.VLE.lines.type * gUI.VLE.lines.size );
 
-	if( !GetObject(hDefaultFont, sizeof(LOGFONT), &logfont) )
+	if( !GetObject(vars.hDefaultFont, sizeof(LOGFONT), &logfont) )
 		return FALSE;
 
-	defaultFontSize.Width = abs( logfont.lfWidth );
-	defaultFontSize.Height = abs( logfont.lfHeight );
+	vars.defaultFontSize.Width = abs( logfont.lfWidth );
+	vars.defaultFontSize.Height = abs( logfont.lfHeight );
 
 	{
-		pErrorMsg		= TEXT( "Font error" );
+		gMain.pErrorMsg		= TEXT( "Font error" );
 
-		InitGDIResource( FontFamily, ff_segoe, TEXT( "Segoe UI" ) );
-		InitGDIResource( Font, segoe_8, ff_segoe, 10, FontStyleRegular, UnitPixel );
-		InitGDIResource( Font, segoe_8_bold, ff_segoe, 10, FontStyleBold, UnitPixel );
-		InitGDIResource( Font, segoe_dh, ff_segoe, defaultFontSize.Height, FontStyleRegular, UnitPixel );
-		InitGDIResource( Font, segoe_dh_bold, ff_segoe, defaultFontSize.Height, FontStyleBold, UnitPixel );
+		InitGDIResource( FontFamily, vars.ff_segoe, TEXT( "Segoe UI" ) );
+		InitGDIResource( Font, vars.segoe_8, vars.ff_segoe, 10, FontStyleRegular, UnitPixel );
+		InitGDIResource( Font, vars.segoe_8_bold, vars.ff_segoe, 10, FontStyleBold, UnitPixel );
+		InitGDIResource( Font, vars.segoe_dh, vars.ff_segoe, vars.defaultFontSize.Height, FontStyleRegular, UnitPixel );
+		InitGDIResource( Font, vars.segoe_dh_bold, vars.ff_segoe, vars.defaultFontSize.Height, FontStyleBold, UnitPixel );
 
-		pErrorMsg		= TEXT( "Resource error" );
+		gMain.pErrorMsg		= TEXT( "Resource error" );
 
 		REAL infoDashes[ ] = { 2, 1 };
 
-		InitGDIResource( Pen, pen_topWindowBar, Color( 255, 0, 0, 255 ) );
-		InitGDIResource( Pen, pen_InfoIdealDash, Color( 255, 40, 40, 40 ), 2.f );	pen_InfoIdealDash->SetDashPattern( infoDashes, ARRAYSIZE( infoDashes ) );
-		InitGDIResource( Pen, pen_InfoUNIFACLine, Color( 255, 40, 40, 40 ), 2.f );
-		InitGDIResource( SolidBrush, brush_UIText, Color( 255, 40, 40, 40 ) );
-		InitGDIResource( SolidBrush, brush_componentText, Color( 200, 40, 40, 40 ) );
-		InitGDIResource( SolidBrush, brush_COIIsMVCText, Color( 200, 100, 100, 255 ) );
-		InitGDIResource( SolidBrush, brush_COIIsSelectedText, Color( 200, 0, 0, 255 ) );
-		InitGDIResource( SolidBrush, brush_componentListBg, Color( 80, 255, 200, 180 ) );
-		InitGDIResource( Pen, brush_componentListOutline, Color( 128, 40, 40, 40 ) );
-		InitGDIResource( SolidBrush, brush_legendText, Color( 255, 55, 96, 179 ) );
-		InitGDIResource( SolidBrush, brush_warningText, Color( 255, 255, 0, 0 ) );
+		InitGDIResource( Pen, vars.pen_topWindowBar, Color( 255, 0, 0, 255 ) );
+		InitGDIResource( Pen, vars.pen_InfoIdealDash, Color( 255, 40, 40, 40 ), 2.f );	vars.pen_InfoIdealDash->SetDashPattern( infoDashes, ARRAYSIZE( infoDashes ) );
+		InitGDIResource( Pen, vars.pen_InfoUNIFACLine, Color( 255, 40, 40, 40 ), 2.f );
+		InitGDIResource( SolidBrush, vars.brush_UIText, Color( 255, 40, 40, 40 ) );
+		InitGDIResource( SolidBrush, vars.brush_componentText, Color( 200, 40, 40, 40 ) );
+		InitGDIResource( SolidBrush, vars.brush_COIIsMVCText, Color( 200, 100, 100, 255 ) );
+		InitGDIResource( SolidBrush, vars.brush_COIIsSelectedText, Color( 200, 0, 0, 255 ) );
+		InitGDIResource( SolidBrush, vars.brush_componentListBg, Color( 80, 255, 200, 180 ) );
+		InitGDIResource( Pen, vars.brush_componentListOutline, Color( 128, 40, 40, 40 ) );
+		InitGDIResource( SolidBrush, vars.brush_legendText, Color( 255, 55, 96, 179 ) );
+		InitGDIResource( SolidBrush, vars.brush_warningText, Color( 255, 255, 0, 0 ) );
 
-		InitGDIResource( Pen, pen_axis, Color( 255, 0, 0, 255 ) );
-		InitGDIResource( SolidBrush, brush_axisArrow, Color(255, 0, 0, 255) );
-		InitGDIResource( Pen, pen_denomLineBold, Color( 128, 40, 40, 40 ) );
-		InitGDIResource( Pen, pen_denomLineNormal, Color( 64, 40, 40, 40 ) );
-		InitGDIResource( Pen, pen_denomNotch, Color( 255, 0, 0, 255 ) );
-		InitGDIResource( SolidBrush, bruch_notchValue, Color( 255, 40, 40, 40 ) );
+		InitGDIResource( Pen, vars.pen_axis, Color( 255, 0, 0, 255 ) );
+		InitGDIResource( SolidBrush, vars.brush_axisArrow, Color(255, 0, 0, 255) );
+		InitGDIResource( Pen, vars.pen_denomLineBold, Color( 128, 40, 40, 40 ) );
+		InitGDIResource( Pen, vars.pen_denomLineNormal, Color( 64, 40, 40, 40 ) );
+		InitGDIResource( Pen, vars.pen_denomNotch, Color( 255, 0, 0, 255 ) );
+		InitGDIResource( SolidBrush, vars.brush_notchValue, Color( 255, 40, 40, 40 ) );
 
 		REAL idealLineDashes[ ] = { 5, 6, 5, 5 };		// (multiplied by pen width)
 		
-		InitGDIResource( Pen, pen_idealT, Color( 255, 31, 119, 180 ), 2.f );				pen_idealT->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealxWt, Color( 255, 217, 95, 2 ), 2.f );				pen_idealxWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealyWt, Color( 255, 107, 174, 214 ), 2.f );				pen_idealyWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealRecovery, Color( 255, 44, 160, 44 ), 2.f );			pen_idealRecovery->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealDistillateWt, Color( 255, 253, 174, 107 ), 2.f );	pen_idealDistillateWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealVLEx, Color( 255, 217, 95, 90 ), 2.f );				pen_idealVLEx->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
-		InitGDIResource( Pen, pen_idealVLEy, Color( 255, 70, 140, 214 ), 2.f );				pen_idealVLEy->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealT, Color( 255, 31, 119, 180 ), 2.f );				vars.pen_idealT->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealxWt, Color( 255, 217, 95, 2 ), 2.f );				vars.pen_idealxWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealyWt, Color( 255, 107, 174, 214 ), 2.f );				vars.pen_idealyWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealRecovery, Color( 255, 44, 160, 44 ), 2.f );			vars.pen_idealRecovery->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealDistillateWt, Color( 255, 253, 174, 107 ), 2.f );	vars.pen_idealDistillateWt->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealVLEx, Color( 255, 217, 95, 90 ), 2.f );				vars.pen_idealVLEx->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
+		InitGDIResource( Pen, vars.pen_idealVLEy, Color( 255, 70, 140, 214 ), 2.f );				vars.pen_idealVLEy->SetDashPattern( idealLineDashes, ARRAYSIZE( idealLineDashes ) );
 
-		InitGDIResource( Pen, pen_UNIFACT, Color( 255, 31, 119, 180 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACxWt, Color( 255, 217, 95, 2 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACyWt, Color( 255, 107, 174, 214 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACRecovery, Color( 255, 44, 160, 44 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACDistillateWt, Color( 255, 253, 174, 107 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACVLEx, Color( 255, 217, 95, 90 ), 2.f );
-		InitGDIResource( Pen, pen_UNIFACVLEy, Color( 255, 70, 140, 214 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACT, Color( 255, 31, 119, 180 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACxWt, Color( 255, 217, 95, 2 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACyWt, Color( 255, 107, 174, 214 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACRecovery, Color( 255, 44, 160, 44 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACDistillateWt, Color( 255, 253, 174, 107 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACVLEx, Color( 255, 217, 95, 90 ), 2.f );
+		InitGDIResource( Pen, vars.pen_UNIFACVLEy, Color( 255, 70, 140, 214 ), 2.f );
 
-		InitGDIResource( GraphicsPath, path_Lines );
+		InitGDIResource( GraphicsPath, vars.path_Lines );
 
-		pErrorMsg		= TEXT( "UI error" );
+		gMain.pErrorMsg		= TEXT( "UI error" );
 
-		pen_lineLookup[ IDEAL_SIM_T ] = pen_idealT;
-		pen_lineLookup[ IDEAL_SIM_COI_XWT ] = pen_idealxWt;
-		pen_lineLookup[ IDEAL_SIM_COI_YWT ] = pen_idealyWt;
-		pen_lineLookup[ IDEAL_SIM_COI_RECOVERY ] = pen_idealRecovery;
-		pen_lineLookup[ IDEAL_SIM_COI_DSTLWT ] = pen_idealDistillateWt;
-		pen_lineLookup[ IDEAL_VLE_T_X ] = pen_idealVLEx;
-		pen_lineLookup[ IDEAL_VLE_T_Y ] = pen_idealVLEy;
+		vars.pen_lineLookup[ IDEAL_SIM_T ] = vars.pen_idealT;
+		vars.pen_lineLookup[ IDEAL_SIM_COI_XWT ] = vars.pen_idealxWt;
+		vars.pen_lineLookup[ IDEAL_SIM_COI_YWT ] = vars.pen_idealyWt;
+		vars.pen_lineLookup[ IDEAL_SIM_COI_RECOVERY ] = vars.pen_idealRecovery;
+		vars.pen_lineLookup[ IDEAL_SIM_COI_DSTLWT ] = vars.pen_idealDistillateWt;
+		vars.pen_lineLookup[ IDEAL_VLE_T_Xa ] = vars.pen_idealVLEx;
+		vars.pen_lineLookup[ IDEAL_VLE_T_Xb ] = vars.pen_idealVLEx;
+		vars.pen_lineLookup[ IDEAL_VLE_T_Ya ] = vars.pen_idealVLEy;
+		vars.pen_lineLookup[ IDEAL_VLE_T_Yb ] = vars.pen_idealVLEy;
 
-		pen_lineLookup[ UNIFAC_SIM_T ] = pen_UNIFACT;
-		pen_lineLookup[ UNIFAC_SIM_COI_XWT ] = pen_UNIFACxWt;
-		pen_lineLookup[ UNIFAC_SIM_COI_YWT ] = pen_UNIFACyWt;
-		pen_lineLookup[ UNIFAC_SIM_COI_RECOVERY ] = pen_UNIFACRecovery;
-		pen_lineLookup[ UNIFAC_SIM_COI_DSTLWT ] = pen_UNIFACDistillateWt;
-		pen_lineLookup[ UNIFAC_VLE_T_X ] = pen_UNIFACVLEx;
-		pen_lineLookup[ UNIFAC_VLE_T_Y ] = pen_UNIFACVLEy;
+		vars.pen_lineLookup[ UNIFAC_SIM_T ] = vars.pen_UNIFACT;
+		vars.pen_lineLookup[ UNIFAC_SIM_COI_XWT ] = vars.pen_UNIFACxWt;
+		vars.pen_lineLookup[ UNIFAC_SIM_COI_YWT ] = vars.pen_UNIFACyWt;
+		vars.pen_lineLookup[ UNIFAC_SIM_COI_RECOVERY ] = vars.pen_UNIFACRecovery;
+		vars.pen_lineLookup[ UNIFAC_SIM_COI_DSTLWT ] = vars.pen_UNIFACDistillateWt;
+		vars.pen_lineLookup[ UNIFAC_VLE_T_Xa ] = vars.pen_UNIFACVLEx;
+		vars.pen_lineLookup[ UNIFAC_VLE_T_Xb ] = vars.pen_UNIFACVLEx;
+		vars.pen_lineLookup[ UNIFAC_VLE_T_Ya ] = vars.pen_UNIFACVLEy;
+		vars.pen_lineLookup[ UNIFAC_VLE_T_Yb ] = vars.pen_UNIFACVLEy;
 	}
 
 	{
-		if( !CreateUIElement( &uicomponent, UI_DROPDOWN, 10, 24, 200, 400, NULL ) )
+		if( !CreateUIElement( &vars.uicomponent, UI_DROPDOWN, 10, 24, 200, 400, NULL ) )
 			return FALSE;
 
 		UINT i, count;
-		count = ListSize( &Indexed );
+		count = ListSize( &gSim.Indexed );
 
 		for( i=0; i<count; ++i ) {
-			IndexedComponent* indexed = ListPtr( IndexedComponent, &Indexed, i );
-			SendMessageW( uicomponent.hwnd, CB_ADDSTRING, 0, ( LPARAM ) indexed->name );		// always WCHAR
+			IndexedComponent* indexed = ListPtr( IndexedComponent, &gSim.Indexed, i );
+			SendMessageW( vars.uicomponent.hwnd, CB_ADDSTRING, 0, ( LPARAM ) indexed->name.str );		// always WCHAR
 		}
-		SendMessage( uicomponent.hwnd, CB_SETCURSEL, 0, 0 );
+		SendMessage( vars.uicomponent.hwnd, CB_SETCURSEL, 0, 0 );
 	}
 
 	{
 		COMBOBOXINFO info;
 		info.cbSize = sizeof(info);
-		if( !GetComboBoxInfo( uicomponent.hwnd, &info ) )
+		if( !GetComboBoxInfo( vars.uicomponent.hwnd, &info ) )
 			return FALSE;
 
-		if( !CreateUIElement( &uiweight, UI_EDIT, uicomponent.x + uicomponent.w + DefLGap, uicomponent.y, 60, 6+abs( info.rcItem.bottom - info.rcItem.top ), TEXT( "0" ) ) )
+		if( !CreateUIElement( &vars.uiweight, UI_EDIT, vars.uicomponent.x + vars.uicomponent.w + DefLGap, vars.uicomponent.y, 60, 6+abs( info.rcItem.bottom - info.rcItem.top ), TEXT( "0" ) ) )
 			return FALSE;		// the +6 doesn't make sense - thanks win32
 
-		if( !CreateUIElement( &uiweightspin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
+		if( !CreateUIElement( &vars.uiweightspin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
 			return FALSE;
-		SendMessage( uiweightspin.hwnd, UDM_SETBUDDY, ( WPARAM ) uiweight.hwnd, 0 );
-		SendMessage( uiweightspin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 100, 0 ) );
+		SendMessage( vars.uiweightspin.hwnd, UDM_SETBUDDY, ( WPARAM ) vars.uiweight.hwnd, 0 );
+		SendMessage( vars.uiweightspin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 100, 0 ) );
 	}
 
 	{
-		if( !CreateUIElement( &uibalance, UI_BUTTON, uiweight.x + uiweight.w + DefLGap, uiweight.y, 60, uiweight.h, TEXT( "Balance" ) ) )
-			return FALSE;
-	}
-
-	{
-		if( !CreateUIElement( &uicoi, UI_BUTTON, uibalance.x + uibalance.w + DefLGap, uibalance.y, uibalance.w, uibalance.h, TEXT( "Analyse" ) ) )
+		if( !CreateUIElement( &vars.uibalance, UI_BUTTON, vars.uiweight.x + vars.uiweight.w + DefLGap, vars.uiweight.y, 60, vars.uiweight.h, TEXT( "Balance" ) ) )
 			return FALSE;
 	}
 
 	{
-		if( !CreateUIElement( &uipressure, UI_EDIT, uicoi.x + uicoi.w + DefLGap * 4, uicoi.y, uiweight.w, uiweight.h, TEXT( "100" ) ) )
+		if( !CreateUIElement( &vars.uicoi, UI_BUTTON, vars.uibalance.x + vars.uibalance.w + DefLGap, vars.uibalance.y, vars.uibalance.w, vars.uibalance.h, TEXT( "Analyse" ) ) )
+			return FALSE;
+	}
+
+	{
+		if( !CreateUIElement( &vars.uipressure, UI_EDIT, vars.uicoi.x + vars.uicoi.w + DefLGap * 4, vars.uicoi.y, vars.uiweight.w, vars.uiweight.h, TEXT( "100" ) ) )
 			return FALSE;		// inclusivity means +1 needed to height calc?
-		uipressure.custom_data = 100;
+		vars.uipressure.custom_data = 100;
 
-		if( !CreateUIElement( &uipressurespin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
+		if( !CreateUIElement( &vars.uipressurespin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
 			return FALSE;
-		SendMessage( uipressurespin.hwnd, UDM_SETBUDDY, ( WPARAM ) uipressure.hwnd, 0 );
-		SendMessage( uipressurespin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 300, 1 ) );
+		SendMessage( vars.uipressurespin.hwnd, UDM_SETBUDDY, ( WPARAM ) vars.uipressure.hwnd, 0 );
+		SendMessage( vars.uipressurespin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 300, 1 ) );
 	}
 
 	{
-		if( !CreateUIElement( &uiplates, UI_EDIT, uipressure.x + uipressure.w + DefLGap, uipressure.y, uipressure.w, uipressure.h, TEXT( "0" ) ) )
+		if( !CreateUIElement( &vars.uiplates, UI_EDIT, vars.uipressure.x + vars.uipressure.w + DefLGap, vars.uipressure.y, vars.uipressure.w, vars.uipressure.h, TEXT( "0" ) ) )
 			return FALSE;		// inclusivity means +1 needed to height calc?
-		uiplates.custom_data = 0;
+		vars.uiplates.custom_data = 0;
 
-		if( !CreateUIElement( &uiplatespin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
+		if( !CreateUIElement( &vars.uiplatespin, UI_SPIN_ARROWS, 0,0,0,0, NULL ) )
 			return FALSE;
-		SendMessage( uiplatespin.hwnd, UDM_SETBUDDY, ( WPARAM ) uiplates.hwnd, 0 );
-		SendMessage( uiplatespin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 10, 0 ) );
+		SendMessage( vars.uiplatespin.hwnd, UDM_SETBUDDY, ( WPARAM ) vars.uiplates.hwnd, 0 );
+		SendMessage( vars.uiplatespin.hwnd, UDM_SETRANGE, 0, MAKELPARAM( 10, 0 ) );
 	}
 
 	{
-		if( !CreateUIElement( &uitoggleview, UI_BUTTON, uiplates.x + uiplates.w + DefLGap, uiplates.y, uibalance.w, uiplates.h, TEXT( "VLE/sim" ) ) )
+		if( !CreateUIElement( &vars.uitoggleview, UI_BUTTON, vars.uiplates.x + vars.uiplates.w + DefLGap, vars.uiplates.y, vars.uibalance.w, vars.uiplates.h, TEXT( "VLE/sim" ) ) )
+			return FALSE;
+	}
+
+#define UIAllign( EntryAbove )	EntryAbove.x, EntryAbove.y + EntryAbove.h, EntryAbove.w, EntryAbove.h
+
+	{
+		if( !CreateUIElement( &vars.uihidecomponents, UI_CHECKBOX, vars.uitoggleview.x + vars.uitoggleview.w + DefLGap * 4, DefSGap*2, 140, vars.uitoggleview.h - 2, TEXT( "Hide modelled?" ) ) )
+			return FALSE;
+		if( !CreateUIElement( &vars.uihideunifac, UI_CHECKBOX, UIAllign( vars.uihidecomponents ), TEXT( "Hide UNIFAC?" ) ) )
+			return FALSE;
+		if( !CreateUIElement( &vars.uihideideal, UI_CHECKBOX, UIAllign( vars.uihideunifac ), TEXT( "Hide ideal solution?" ) ) )
 			return FALSE;
 	}
 
 	{
-		if( !CreateUIElement( &uihidecomponents, UI_CHECKBOX, uitoggleview.x + uitoggleview.w + DefLGap * 4, DefSGap*2, 140, uitoggleview.h - 2, TEXT( "Hide modelled?" ) ) )
+		if( !CreateUIElement( &vars.uivlle, UI_CHECKBOX, vars.uihidecomponents.x + vars.uihidecomponents.w + DefLGap, vars.uihidecomponents.y, vars.uihidecomponents.w, vars.uihidecomponents.h, TEXT( "Model LLE?" ) ) )
 			return FALSE;
-		if( !CreateUIElement( &uihideunifac, UI_CHECKBOX, uihidecomponents.x, uihidecomponents.y + uihidecomponents.h, uihidecomponents.w, uihidecomponents.h, TEXT( "Hide UNIFAC?" ) ) )
+		if( !CreateUIElement( &vars.uidryorganics, UI_CHECKBOX, UIAllign( vars.uivlle ), TEXT( "Dry organic phase?" ) ) )
 			return FALSE;
-		if( !CreateUIElement( &uihideideal, UI_CHECKBOX, uihideunifac.x, uihideunifac.y + uihideunifac.h, uihideunifac.w, uihideunifac.h, TEXT( "Hide ideal solution?" ) ) )
+		if( !CreateUIElement( &vars.uipurewater, UI_CHECKBOX, UIAllign( vars.uidryorganics ), TEXT( "Pure water phase?" )  ) )
 			return FALSE;
 	}
 
 	{
-		if( !CreateUIElement( &uihideliquidpurities, UI_CHECKBOX, uihidecomponents.x + uihidecomponents.w + DefLGap, uihidecomponents.y, uihidecomponents.w, uihidecomponents.h, TEXT( "Hide liquid purities?" ) ) )
+		if( !CreateUIElement( &vars.uihideliquidpurities, UI_CHECKBOX, vars.uivlle.x + vars.uivlle.w + DefLGap, vars.uivlle.y, vars.uivlle.w, vars.uivlle.h, TEXT( "Hide liquid purities?" ) ) )
 			return FALSE;
-		if( !CreateUIElement( &uihidevapourpurity, UI_CHECKBOX, uihideliquidpurities.x, uihidecomponents.y + uihidecomponents.h, uihideliquidpurities.w, uihideliquidpurities.h, TEXT( "Hide vapour purity?" ) ) )
+		if( !CreateUIElement( &vars.uihidevapourpurity, UI_CHECKBOX, UIAllign( vars.uihideliquidpurities ), TEXT( "Hide vapour purity?" ) ) )
 			return FALSE;
-		if( !CreateUIElement( &uihiderecovery, UI_CHECKBOX, uihidevapourpurity.x, uihidevapourpurity.y + uihidevapourpurity.h, uihidevapourpurity.w, uihidevapourpurity.h, TEXT( "Hide recovery?" )  ) )
+		if( !CreateUIElement( &vars.uihiderecovery, UI_CHECKBOX, UIAllign( vars.uihidevapourpurity ), TEXT( "Hide recovery?" )  ) )
 			return FALSE;
 	}
+#undef UIAllign
 
-	SendMessage( uihideliquidpurities.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
-	SendMessage( uihidevapourpurity.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
-	SendMessage( uihiderecovery.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
+	SendMessage( vars.uihideliquidpurities.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
+	SendMessage( vars.uihidevapourpurity.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
+	SendMessage( vars.uihiderecovery.hwnd, BM_SETCHECK, BST_CHECKED, 0 );
+
+	// start as greyed out until water and organics are added
+	EnableWindow( vars.uidryorganics.hwnd, FALSE );
+	EnableWindow( vars.uipurewater.hwnd, FALSE );
 
 	// allow edit to respond to user inputs
-	blockEditMessage = FALSE;
-	pErrorMsg = NULL;
+	vars.blockEditMessage = FALSE;
+	gMain.pErrorMsg = NULL;
 	return TRUE;
 }
 
@@ -1620,22 +1703,22 @@ VOID UI_Shutdown( ) {
 
 	UINT i, count;
 
-	count = ListSize( &GDIResources );
+	count = ListSize( &vars.GDIResources );
 	for( i=0; i<count; ++i ) {
-		GdiplusBase* elem = *ListPtr( GdiplusBase*, &GDIResources, count-i-1 );		// do it in reverse order, just in case later resources depend on earlier ones, etc
+		GdiplusBase* elem = *ListPtr( GdiplusBase*, &vars.GDIResources, count-i-1 );		// do it in reverse order, just in case later resources depend on earlier ones, etc
 		delete elem;
 	}
 
-	ListDeallocate( &Distillation.lines );
-	ListDeallocate( &VLE.lines );
-	ListDeallocate( &pathPointList );
-	ListDeallocate( &pathRenderData );
-	ListDeallocate( &GDIResources );
+	ListDeallocate( &gUI.Distillation.lines );
+	ListDeallocate( &gUI.VLE.lines );
+	ListDeallocate( &vars.pathPointList );
+	ListDeallocate( &vars.pathRenderData );
+	ListDeallocate( &vars.GDIResources );
 
 	// the only GDI resource that's not automatically deleted
-	delete offscreen;
+	delete vars.offscreen;
 }
 
 VOID UI_QueuePaint( ) {
-	InvalidateRect( hParentWnd, NULL, FALSE );
+	InvalidateRect( gMain.hParentWnd, NULL, FALSE );
 }
